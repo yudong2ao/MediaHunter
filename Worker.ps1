@@ -1,4 +1,4 @@
-# Worker.ps1
+﻿# Worker.ps1
 # Version: 1.9.17 纯PS反射 + OOM防溢出 + 参数防注入 + 独立并发日志 + logs子目录归档清理
 
 $logPath = Join-Path $PSScriptRoot "worker_debug.log"
@@ -144,7 +144,8 @@ try {
     
     $dangerousArgs = @("--exec", "--postprocessor-args", "--config-location", "--cookies-from-browser", "--netrc")
     foreach ($badArg in $dangerousArgs) {
-        if ($task.cmdArgs -match "(?i)\s$badArg\b") {
+        # 同时拦截行首、空白分隔以及 --flag=value 形式的危险参数
+        if ($task.cmdArgs -match "(?i)(?:^|\s)$badArg(?:\b|=)") {
             exit 
         }
     }
@@ -173,8 +174,8 @@ try {
     $pinfo.RedirectStandardOutput = $true
     $pinfo.RedirectStandardError = $true
     
-    $pinfo.StandardOutputEncoding = [System.Text.Encoding]::Default
-    $pinfo.StandardErrorEncoding = [System.Text.Encoding]::Default
+    $pinfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $pinfo.StandardErrorEncoding = [System.Text.Encoding]::UTF8
 
     $process = New-Object System.Diagnostics.Process
     $process.StartInfo = $pinfo
@@ -248,10 +249,14 @@ try {
         }
     }
     
+    # 等待异步重定向输出流完全刷空，防止失败日志丢失末尾报错行
+    $process.WaitForExit()
     $exitCode = $process.ExitCode
 
     Unregister-Event -SourceIdentifier $outEvent.Name
     Unregister-Event -SourceIdentifier $errEvent.Name
+    Remove-Job -Id $outEvent.Id, $errEvent.Id -Force -ErrorAction SilentlyContinue
+    $process.Dispose()
     
     $stdout = $global:stdoutQueue -join "`r`n"
     $stderr = $global:stderrQueue -join "`r`n"

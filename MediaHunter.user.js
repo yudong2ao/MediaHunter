@@ -32,14 +32,21 @@
     const PROBE_TIMEOUT_MS = 8000;
     const MAX_TEXT_INSPECT_BYTES = 2 * 1024 * 1024;
     const MAX_BINARY_SNIFF_BYTES = 512 * 1024;
+    const SNIFF_TIMEOUT_MS = 3000;
+    const MAX_FORCE_URLS = 200;
+    const UTF8_DECODER = new TextDecoder("utf-8");
     const REGEX_MEDIA_EXT_FAST = /\.(?:m3u8|mpd|mp4|flv|m4a|m4s)/i;
     const REGEX_LIKELY_PREVIEW = /\/thumb[-_]|preview|\.t\.(?:av1\.)?mp4(?:\?|$)/i;
+    const REGEX_MEDIA_AUDIO_PATH = /\/media-audio-[a-z0-9_-]+\/?$/i;
+    const REGEX_MEDIA_VIDEO_PATH = /\/media-video-[a-z0-9_-]+\/?$/i;
+    const REGEX_BILIBILI_AUDIO = /-1-302\d{2}\.m4s/i;
+    const REGEX_AUDIO_WORD = /audio/i;
     let activeSniffCount = 0;
     let activeProbeCount = 0;
     let activeManifestCount = 0;
     const probeQueue = [];
     const manifestQueue = [];
-    const INFLIGHT_URLS = new Set();
+    const INFLIGHT_KEYS = new Set();
     const PARSED_MANIFEST_KEYS = new Set();
     const FAILED_PROBE_KEYS = new Set();
     const RETRY_SCHEDULED_KEYS = new Set();
@@ -131,6 +138,24 @@
 
     function safeHTML(htmlStr) {
         return ttPolicy ? ttPolicy.createHTML(htmlStr) : htmlStr;
+    }
+
+    function escapeHtml(str) {
+        return String(str == null ? '' : str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function addForceUrl(targetSet, url) {
+        if (!url) return;
+        if (targetSet.has(url)) return;
+        if (targetSet.size >= MAX_FORCE_URLS) {
+            targetSet.delete(targetSet.values().next().value);
+        }
+        targetSet.add(url);
     }
 
     const INTERCEPTED_TEXTS = new Map();
@@ -400,13 +425,23 @@
         return "";
     }
 
-    // 流式读取 Response.body 的前 1KB 字节以检测内容特征
+    // 流式读取 Response.body 的前 1KB 字节以检测内容特征，带超时保护防止并发槽位泄漏
     async function sniffStreamSignature(responseClone) {
         if (!responseClone.body || typeof responseClone.body.getReader !== 'function') return null;
         const reader = responseClone.body.getReader();
         const chunks = [];
         let receivedLength = 0;
-        try {
+        let timeoutId = null;
+        let cancelled = false;
+        const cancelReader = () => {
+            if (cancelled) return;
+            cancelled = true;
+            try {
+                const cancelRet = reader.cancel();
+                if (cancelRet && typeof cancelRet.catch === 'function') cancelRet.catch(() => { });
+            } catch (err) { }
+        };
+        const readTask = (async () => {
             while (receivedLength < 1024) {
                 const { value, done } = await reader.read();
                 if (done) break;
@@ -422,14 +457,21 @@
                 combined.set(chunk, offset);
                 offset += chunk.length;
             }
-            const decoder = new TextDecoder("utf-8");
-            return decoder.decode(combined);
+            return UTF8_DECODER.decode(combined);
+        })().catch(() => null);
+        const timeoutTask = new Promise((resolve) => {
+            timeoutId = setTimeout(() => {
+                cancelReader();
+                resolve(null);
+            }, SNIFF_TIMEOUT_MS);
+        });
+        try {
+            return await Promise.race([readTask, timeoutTask]);
         } catch (e) {
             return null;
         } finally {
-            try {
-                await reader.cancel();
-            } catch (err) { }
+            if (timeoutId) clearTimeout(timeoutId);
+            cancelReader();
         }
     }
 
@@ -451,7 +493,7 @@
         });
     }
 
-    function detectFormat(url, contentType) {
+    function detectFormat(url, contentType, parsedUrl = null) {
         // [核心修复点] 强制内容透视映射：如果在标记池中，无视一切强制赋予对应流媒体属性
         if (FORCE_M3U8_URLS.has(url)) {
             return { type: 'application/vnd.apple.mpegurl', ext: 'm3u8' };
@@ -461,7 +503,7 @@
         }
 
         try {
-            const urlObj = new URL(url, document.baseURI);
+            const urlObj = parsedUrl || new URL(url, document.baseURI);
             const path = urlObj.pathname.toLowerCase();
             const params = urlObj.search.toLowerCase();
 
@@ -501,10 +543,10 @@
                 cleanContentType.includes('json')
             );
             if (!isBlockedContentType) {
-                if (/\/media-audio-[a-z0-9_-]+\/?$/i.test(path)) {
+                if (REGEX_MEDIA_AUDIO_PATH.test(path)) {
                     return { type: 'audio/mp4', ext: 'm4a' };
                 }
-                if (/\/media-video-[a-z0-9_-]+\/?$/i.test(path)) {
+                if (REGEX_MEDIA_VIDEO_PATH.test(path)) {
                     return { type: 'video/mp4', ext: 'mp4' };
                 }
             }
@@ -518,10 +560,10 @@
         return null;
     }
 
-    function getMediaDedupKey(url) {
+    function getMediaDedupKey(url, parsedUrl = null) {
         if (!url) return '';
         try {
-            const urlObj = new URL(url, document.baseURI);
+            const urlObj = parsedUrl || new URL(url, document.baseURI);
             // 仅对 douyinvod.com 分轨地址按对象路径去重，避免同轨多 CDN 节点重复刷屏
             if (urlObj.hostname === 'douyinvod.com' || urlObj.hostname.endsWith('.douyinvod.com')) {
                 const match = urlObj.pathname.match(/\/video\/tos\/[^/]+\/([^/]+\/[^/]+\/media-(?:video|audio)-[^/?#]+)/i);
@@ -531,18 +573,18 @@
         return url;
     }
 
-    function getMediaType(format, url) {
+    function getMediaType(format, url, parsedUrl = null) {
         // 优先识别明确的分轨路径标识，防止抖音音频轨因响应头 video/mp4 被误判为视频
         if (url) {
             try {
-                const path = new URL(url, document.baseURI).pathname;
-                if (/\/media-audio-[a-z0-9_-]+\/?$/i.test(path)) return 'audio';
-                if (/\/media-video-[a-z0-9_-]+\/?$/i.test(path)) return 'video';
+                const path = (parsedUrl || new URL(url, document.baseURI)).pathname;
+                if (REGEX_MEDIA_AUDIO_PATH.test(path)) return 'audio';
+                if (REGEX_MEDIA_VIDEO_PATH.test(path)) return 'video';
             } catch (e) { }
         }
         if (format.type && format.type.includes('audio')) return 'audio';
         if (format.type && format.type.includes('video')) return 'video';
-        if (url && (/-1-302\d{2}\.m4s/i.test(url) || /audio/i.test(url))) return 'audio';
+        if (url && (REGEX_BILIBILI_AUDIO.test(url) || REGEX_AUDIO_WORD.test(url))) return 'audio';
         if (format.ext) return ['mp3', 'wav', 'ogg', 'aac', 'flac', 'm4a', 'mka'].includes(format.ext) ? 'audio' : 'video';
         if (format.ext === 'mpd') return 'video';
         return 'video';
@@ -585,6 +627,17 @@
         });
     }
 
+    function makeEmptyManifestMeta(meta) {
+        const width = (meta && meta.width) || 0;
+        const height = (meta && meta.height) || 0;
+        return {
+            duration: 0,
+            width: width,
+            height: height,
+            resolution: getResolution(width, height)
+        };
+    }
+
     async function parseM3u8(url, visited = new Set(), inheritedMeta = { width: 0, height: 0 }) {
         if (visited.has(url)) return null;
         visited.add(url);
@@ -604,7 +657,8 @@
                     for (let j = i + 1; j < lines.length; j++) {
                         if (lines[j] && !lines[j].startsWith("#")) { urlLine = lines[j]; break; }
                     }
-                    if (urlLine && bandwidth > maxBandwidth) {
+                    // 兼容未声明 BANDWIDTH（值为 0）的 Master Variant，避免 bestVariant 始终为空
+                    if (urlLine && (!bestVariant || bandwidth > maxBandwidth)) {
                         maxBandwidth = bandwidth;
                         bestVariant = {
                             url: new URL(urlLine, url).href,
@@ -615,13 +669,15 @@
                 }
             }
 
-            if (isMaster && bestVariant) return await parseM3u8(bestVariant.url, visited, bestVariant) || bestVariant;
+            if (isMaster && bestVariant) {
+                return await parseM3u8(bestVariant.url, visited, bestVariant) || makeEmptyManifestMeta(bestVariant);
+            }
 
             const regexDuration = /#EXTINF:\s*([\d\.]+)/g;
             let match, hasSegments = false;
             while ((match = regexDuration.exec(text)) !== null) { hasSegments = true; duration += parseFloat(match[1]); }
 
-            if (!hasSegments && !isMaster) return inheritedMeta;
+            if (!hasSegments && !isMaster) return makeEmptyManifestMeta(inheritedMeta);
 
             // 加密清单（非 NONE）或 fMP4 清单（#EXT-X-MAP）无法通过 H.264 TS SPS 解析，直接跳过首片下载与扫描
             const isEncrypted = /#EXT-X-KEY:[^\r\n]*METHOD=(?!NONE\b)[A-Z0-9-]+/i.test(text);
@@ -639,10 +695,11 @@
 
             return {
                 duration: duration,
-                width: inheritedMeta.width, height: inheritedMeta.height,
-                resolution: getResolution(inheritedMeta.width, inheritedMeta.height)
+                width: inheritedMeta.width || 0,
+                height: inheritedMeta.height || 0,
+                resolution: getResolution(inheritedMeta.width || 0, inheritedMeta.height || 0)
             };
-        } catch (e) { return inheritedMeta; }
+        } catch (e) { return makeEmptyManifestMeta(inheritedMeta); }
     }
 
     function parseIsoDuration(durationStr) {
@@ -701,7 +758,7 @@
                 height: maxHeight,
                 resolution: getResolution(maxWidth, maxHeight)
             };
-        } catch (e) { return inheritedMeta; }
+        } catch (e) { return makeEmptyManifestMeta(inheritedMeta); }
     }
 
     // 解密并提取 Next.js 数据节点 (__NEXT_DATA__) 中伪装的媒体链接
@@ -720,7 +777,7 @@
                 const decrypted = JSON.parse(decryptedStr);
                 if (decrypted && decrypted.videoUrl) {
                     // 将伪装成图片的视频流地址加入强 M3U8 白名单以穿透过滤忽略机制
-                    FORCE_M3U8_URLS.add(decrypted.videoUrl);
+                    addForceUrl(FORCE_M3U8_URLS, decrypted.videoUrl);
 
                     let resStr = '720P';
                     if (video?.sources?.[0]?.resolution) {
@@ -846,7 +903,7 @@
                 }
                 if (!GLOBAL_EXTRACTED_TEXT_URLS.has(cleanUrl)) {
                     GLOBAL_EXTRACTED_TEXT_URLS.add(cleanUrl);
-                    if (!STATE.sniffedUrls.has(cleanUrl) && !INFLIGHT_URLS.has(cleanUrl)) {
+                    if (!STATE.sniffedUrls.has(cleanUrl) && !INFLIGHT_KEYS.has(getMediaDedupKey(cleanUrl))) {
                         checkNetworkResource(cleanUrl, null, sourceSessionId);
                     }
                 }
@@ -1006,7 +1063,7 @@
                                 window.top.postMessage({ type: 'MH_SYNC_DOM_RES', resolution: liveRes, width: el.videoWidth, height: el.videoHeight, duration: el.duration }, '*');
                             }
                         }
-                        if (PAGE_SESSION_ID === liveSession && liveSrc && !(el.readyState >= 1 && (!isVideoEl || el.videoWidth > 0)) && !STATE.sniffedUrls.has(liveSrc) && !INFLIGHT_URLS.has(liveSrc)) {
+                        if (PAGE_SESSION_ID === liveSession && liveSrc && !(el.readyState >= 1 && (!isVideoEl || el.videoWidth > 0)) && !STATE.sniffedUrls.has(liveSrc) && !INFLIGHT_KEYS.has(getMediaDedupKey(liveSrc))) {
                             checkNetworkResource(liveSrc, null, liveSession);
                         }
                     }, 150);
@@ -1044,7 +1101,7 @@
                 }
                 if (!activeCurrentSrc || src !== activeCurrentSrc) {
                     DOM_CACHE.set(el, src);
-                    if (!STATE.sniffedUrls.has(src) && !INFLIGHT_URLS.has(src)) {
+                    if (!STATE.sniffedUrls.has(src) && !INFLIGHT_KEYS.has(getMediaDedupKey(src))) {
                         checkNetworkResource(src, el.type || null, currentSession);
                     }
                     return;
@@ -1147,13 +1204,14 @@
 
         const markManifestSignature = (url, text) => {
             if (!url || !text || typeof text !== 'string') return false;
-            const head = text.slice(0, 4096).trimStart();
+            const head = text.slice(0, 4096).replace(/^\uFEFF/, '').trimStart();
             if (head.startsWith('#EXTM3U')) {
-                FORCE_M3U8_URLS.add(url);
+                addForceUrl(FORCE_M3U8_URLS, url);
                 return true;
             }
-            if (head.includes('<MPD') || head.includes('<Period')) {
-                FORCE_MPD_URLS.add(url);
+            // 排除 HTML 页面，防止网页正文包含 <MPD 字样时误写入强制 MPD 白名单与缓存
+            if (!/^<!doctype\s+html|^<html/i.test(head) && (head.includes('<MPD') || head.includes('<Period'))) {
+                addForceUrl(FORCE_MPD_URLS, url);
                 return true;
             }
             return false;
@@ -1260,8 +1318,7 @@
                                     clone.text().then(text => {
                                         if (text && typeof text === 'string' && text.length <= MAX_TEXT_INSPECT_BYTES) {
                                             const hitSig = markManifestSignature(url, text);
-                                            const lowerUrl = url.toLowerCase();
-                                            if (hitSig || lowerUrl.includes('.m3u8') || FORCE_M3U8_URLS.has(url) || lowerUrl.includes('.mpd') || FORCE_MPD_URLS.has(url)) {
+                                            if (hitSig) {
                                                 cacheInterceptedText(url, text);
                                             }
                                             checkNetworkResource(url, cleanCT, reqSession);
@@ -1389,7 +1446,7 @@
                                             const text = this.responseText;
                                             if (text && typeof text === 'string' && text.length <= MAX_TEXT_INSPECT_BYTES) {
                                                 const hitSig = markManifestSignature(url, text);
-                                                if (hitSig || lowerUrl.includes('.m3u8') || FORCE_M3U8_URLS.has(url) || lowerUrl.includes('.mpd') || FORCE_MPD_URLS.has(url)) {
+                                                if (hitSig) {
                                                     cacheInterceptedText(url, text);
                                                 }
                                                 checkNetworkResource(url, cleanCT, reqSession);
@@ -1407,10 +1464,10 @@
                                             } catch (err) { }
                                         } else if (this.responseType === 'arraybuffer' && this.response && this.response.byteLength <= MAX_BINARY_SNIFF_BYTES) {
                                             try {
-                                                const text = new TextDecoder("utf-8").decode(this.response);
+                                                const text = UTF8_DECODER.decode(this.response);
                                                 if (text) {
                                                     const hitSig = markManifestSignature(url, text);
-                                                    if (hitSig || lowerUrl.includes('.m3u8') || FORCE_M3U8_URLS.has(url) || lowerUrl.includes('.mpd') || FORCE_MPD_URLS.has(url)) {
+                                                    if (hitSig) {
                                                         cacheInterceptedText(url, text);
                                                     }
                                                     checkNetworkResource(url, cleanCT, reqSession);
@@ -1448,19 +1505,25 @@
             console.warn("MediaHunter: XHR hook skipped", e);
         }
 
+        const shouldIgnoreResourceUrl = (url) => !url || (REGEX_IGNORE_URLS.test(url) && !FORCE_M3U8_URLS.has(url) && !FORCE_MPD_URLS.has(url));
+        let bufferedSupported = false;
+
         if (window.PerformanceObserver) {
             try {
                 const observer = new PerformanceObserver((list) => {
                     const currentSession = PAGE_SESSION_ID;
-                    list.getEntries().forEach(entry => {
-                        // 允许处理脚本初始化前已缓冲的早期资源，直接交给 checkNetworkResource 过滤与排重
-                        if (entry.entryType === 'resource') {
+                    const entries = list.getEntries();
+                    for (let i = 0; i < entries.length; i++) {
+                        const entry = entries[i];
+                        // 前置拦截静态资源，避免每个图片/JS/TS 分片都创建 async Promise
+                        if (entry.entryType === 'resource' && !shouldIgnoreResourceUrl(entry.name)) {
                             checkNetworkResource(entry.name, null, currentSession);
                         }
-                    });
+                    }
                 });
                 try {
                     observer.observe({ type: 'resource', buffered: true });
+                    bufferedSupported = true;
                 } catch (e) {
                     observer.observe({ entryTypes: ['resource'] });
                 }
@@ -1469,10 +1532,15 @@
             }
         }
 
-        if (window.performance && window.performance.getEntriesByType) {
-            window.performance.getEntriesByType('resource').forEach(entry => {
-                checkNetworkResource(entry.name, null, PAGE_SESSION_ID);
-            });
+        // 仅在不支持 buffered: true 观测时回退手动遍历早期资源，避免启动期双倍检测
+        if (!bufferedSupported && window.performance && window.performance.getEntriesByType) {
+            const entries = window.performance.getEntriesByType('resource');
+            for (let i = 0; i < entries.length; i++) {
+                const name = entries[i].name;
+                if (!shouldIgnoreResourceUrl(name)) {
+                    checkNetworkResource(name, null, PAGE_SESSION_ID);
+                }
+            }
         }
     }
 
@@ -1552,30 +1620,31 @@
         if (!url) return;
         if (sourceSessionId !== PAGE_SESSION_ID) return;
 
-        const lowerUrl = url.toLowerCase();
-        if (REGEX_IGNORE_URLS.test(lowerUrl) && !FORCE_M3U8_URLS.has(url) && !FORCE_MPD_URLS.has(url)) return;
+        if (REGEX_IGNORE_URLS.test(url) && !FORCE_M3U8_URLS.has(url) && !FORCE_MPD_URLS.has(url)) return;
+
+        let parsedUrl = null;
+        try { parsedUrl = new URL(url, document.baseURI); } catch (e) { }
+
+        const dedupKey = getMediaDedupKey(url, parsedUrl);
+        if (INFLIGHT_KEYS.has(dedupKey)) return;
 
         const isKnown = STATE.sniffedUrls.has(url);
-        if (INFLIGHT_URLS.has(url)) return;
-
-        const format = detectFormat(url, contentType);
+        const format = detectFormat(url, contentType, parsedUrl);
         if (!format) return;
 
         const mediaItem = {
-            url: url, type: getMediaType(format, url), ext: format.ext || (format.type ? format.type.split('/')[1] : 'unknown'),
+            url: url, type: getMediaType(format, url, parsedUrl), ext: format.ext || (format.type ? format.type.split('/')[1] : 'unknown'),
             duration: 0, width: 0, height: 0, resolution: '', resGuessed: false,
             referer: window.location.href,
-            origin: window.location.origin
+            origin: window.location.origin,
+            _dedupKey: dedupKey
         };
-
-        const dedupKey = getMediaDedupKey(url);
-        mediaItem._dedupKey = dedupKey;
 
         if (isKnown && mediaItem.ext !== 'm3u8' && mediaItem.ext !== 'mpd') return;
         if ((mediaItem.ext === 'm3u8' || mediaItem.ext === 'mpd') && PARSED_MANIFEST_KEYS.has(dedupKey)) return;
 
         const reqSessionId = sourceSessionId;
-        INFLIGHT_URLS.add(url);
+        INFLIGHT_KEYS.add(dedupKey);
 
         try {
             if (mediaItem.ext === 'm3u8') {
@@ -1631,7 +1700,7 @@
                 }
             }
         } finally {
-            INFLIGHT_URLS.delete(url);
+            INFLIGHT_KEYS.delete(dedupKey);
         }
     }
 
@@ -1672,10 +1741,31 @@
         shadowRoot.appendChild(root);
 
         window.addEventListener('message', (event) => {
-            if (event.data && event.data.type === 'MH_ADD_MEDIA') {
-                addMedia(event.data.media);
-            } else if (event.data && event.data.type === 'MH_SYNC_DOM_RES') {
-                syncDomRes(event.data.resolution, event.data.width, event.data.height, event.data.duration);
+            const data = event && event.data;
+            if (!data || typeof data !== 'object') return;
+            if (data.type === 'MH_ADD_MEDIA') {
+                const m = data.media;
+                if (!m || typeof m !== 'object' || typeof m.url !== 'string' || !/^https?:\/\//i.test(m.url)) return;
+                // 校验并清洗跨 iframe 上报数据，禁止伪造 isPageUrl 与非 http 协议
+                addMedia({
+                    url: m.url,
+                    type: m.type === 'audio' ? 'audio' : 'video',
+                    ext: (typeof m.ext === 'string' && /^[a-z0-9]{1,12}$/i.test(m.ext)) ? m.ext.toLowerCase() : 'mp4',
+                    duration: (typeof m.duration === 'number' && isFinite(m.duration) && m.duration > 0) ? m.duration : 0,
+                    width: (typeof m.width === 'number' && isFinite(m.width) && m.width > 0) ? m.width : 0,
+                    height: (typeof m.height === 'number' && isFinite(m.height) && m.height > 0) ? m.height : 0,
+                    resolution: (typeof m.resolution === 'string') ? m.resolution.slice(0, 32) : '',
+                    resGuessed: Boolean(m.resGuessed),
+                    referer: (typeof m.referer === 'string' && /^https?:\/\//i.test(m.referer)) ? m.referer : window.location.href,
+                    origin: (typeof m.origin === 'string' && /^https?:\/\//i.test(m.origin)) ? m.origin : window.location.origin
+                });
+            } else if (data.type === 'MH_SYNC_DOM_RES') {
+                if (typeof data.resolution !== 'string' || !data.resolution) return;
+                const d = (typeof data.duration === 'number' && isFinite(data.duration) && data.duration > 0) ? data.duration : 0;
+                if (!d) return;
+                const w = (typeof data.width === 'number' && isFinite(data.width) && data.width > 0) ? data.width : 0;
+                const h = (typeof data.height === 'number' && isFinite(data.height) && data.height > 0) ? data.height : 0;
+                syncDomRes(data.resolution.slice(0, 32), w, h, d);
             }
         });
     }
@@ -1698,11 +1788,12 @@
                 let w = m.width || 0;
                 let h = m.height || 0;
 
-                if (h === 0 && m.resolution) {
-                    const matchP = m.resolution.match(/(\d{3,4})P/i);
+                const resStr = typeof m.resolution === 'string' ? m.resolution : '';
+                if (h === 0 && resStr) {
+                    const matchP = resStr.match(/(\d{3,4})P/i);
                     if (matchP) h = parseInt(matchP[1]);
                     else {
-                        const matchX = m.resolution.match(/(\d+)x(\d+)/i);
+                        const matchX = resStr.match(/(\d+)x(\d+)/i);
                         if (matchX) {
                             w = parseInt(matchX[1]);
                             h = parseInt(matchX[2]);
@@ -1710,9 +1801,10 @@
                     }
                 }
 
-                if (m.resolution.toUpperCase() === '8K') h = 4320;
-                if (m.resolution.toUpperCase() === '4K') h = 2160;
-                if (m.resolution.toUpperCase() === '2K') h = 1440;
+                const resUpper = resStr.toUpperCase();
+                if (resUpper === '8K') h = 4320;
+                if (resUpper === '4K') h = 2160;
+                if (resUpper === '2K') h = 1440;
 
                 if (w > 0 && w < 360) return false;
                 if (h > 0 && h < 360) return false;
@@ -1848,13 +1940,17 @@
 
     // 统一构建 yt-dlp 命令行参数，按真实站点关系动态注入 Sec-Fetch-* 与 Origin 头
     function buildYtDlpArgs(media, downloadExt) {
-        const targetUrl = media.url;
-        const safeTitle = (media.title || "未命名媒体").replace(/[\r\n"'|&<>*:?/\\]/g, ' ').trim();
-        const refererUrl = media.referer || window.location.href;
-        const refererOrigin = media.origin || window.location.origin;
+        const targetUrl = String(media.url || '');
+        const safeTitle = String(media.title || "未命名媒体")
+            .replace(/[\x00-\x1f"'|&<>*:?/\\]/g, ' ')
+            .replace(/%/g, '％')
+            .replace(/\s+/g, ' ')
+            .trim() || "未命名媒体";
+        const refererUrl = String(media.referer || window.location.href);
+        const refererOrigin = String(media.origin || window.location.origin).replace(/[\x00-\x1f"]/g, '');
 
-        const asciiTargetUrl = targetUrl.replace(/[^\x00-\x7F]/g, c => encodeURIComponent(c));
-        const asciiRefererUrl = refererUrl.replace(/[^\x00-\x7F]/g, c => encodeURIComponent(c));
+        const asciiTargetUrl = targetUrl.replace(/"/g, '%22').replace(/[^\x00-\x7F]/g, c => encodeURIComponent(c));
+        const asciiRefererUrl = refererUrl.replace(/"/g, '%22').replace(/[^\x00-\x7F]/g, c => encodeURIComponent(c));
 
         const headerParts = [];
         if (media.isPageUrl) {
@@ -1898,8 +1994,10 @@
             let durationStr = !media.isPageUrl ? formatDuration(media.duration) : '--:--';
             let durationHtml = `<span class="mh-tag-dur">${durationStr}</span>`;
 
-            let resHtml = `<span class="mh-tag-txt">${media.resolution || '--'}</span>`;
-            let extHtml = `<span class="mh-tag-txt">.${media.ext.toUpperCase()}</span>`;
+            let resHtml = `<span class="mh-tag-txt">${escapeHtml(media.resolution || '--')}</span>`;
+            const safeExtStr = (typeof media.ext === 'string' && media.ext ? media.ext : 'unknown').toUpperCase();
+            let extHtml = `<span class="mh-tag-txt">.${escapeHtml(safeExtStr)}</span>`;
+            const safeId = escapeHtml(media.id);
 
             let currentCopyText = "复制";
             if (media._copyUntil && Date.now() < media._copyUntil) {
@@ -1921,16 +2019,22 @@
             card.innerHTML = safeHTML(`
                 <div class="mh-card-top">
                     <div class="mh-card-icon">${icon}</div>
-                    <div class="mh-card-title" title="${media.title}">${media.title}</div>
+                    <div class="mh-card-title"></div>
                 </div>
                 <div class="mh-card-bottom">
                     <div class="mh-info-group">${durationHtml}${resHtml}${extHtml}</div>
                     <div class="mh-actions">
-                        <button class="mh-btn mh-btn-copy" id="mh-copy-${media.id}" title="单击复制直链，按住 Alt + 单击复制 yt-dlp 命令">${currentCopyText}</button>
-                        <button class="mh-btn mh-btn-ytdlp" id="mh-dl-${media.id}" style="${dlBtnStyle}">${currentDlText}</button>
+                        <button class="mh-btn mh-btn-copy" id="mh-copy-${safeId}" title="单击复制直链，按住 Alt + 单击复制 yt-dlp 命令">${escapeHtml(currentCopyText)}</button>
+                        <button class="mh-btn mh-btn-ytdlp" id="mh-dl-${safeId}" style="${dlBtnStyle}">${escapeHtml(currentDlText)}</button>
                     </div>
                 </div>
             `);
+
+            // 使用 textContent / title 属性安全写入标题，避免特殊字符截断或 HTML 注入
+            const titleEl = card.querySelector('.mh-card-title');
+            const displayTitle = String(media.title || '未知媒体资源');
+            titleEl.textContent = displayTitle;
+            titleEl.title = displayTitle;
 
             let downloadExt = "%(ext)s";
             if (media.ext === 'm4s') {
@@ -1958,18 +2062,37 @@
 
                 if (media._copyTimer) clearTimeout(media._copyTimer);
                 media._copyTimer = setTimeout(() => {
-                    const btn = shadowRoot.getElementById(`mh-copy-${media.id}`);
+                    const btn = shadowRoot ? shadowRoot.getElementById(`mh-copy-${media.id}`) : null;
                     if (btn) btn.innerText = "复制";
                 }, 2000);
             };
 
             const btnDl = card.querySelector(`#mh-dl-${media.id}`);
-            btnDl.onclick = (e) => {
+            btnDl.onclick = () => {
+                if (media._dlPending) return;
+                media._dlPending = true;
+                const reqSession = PAGE_SESSION_ID;
                 const { safeTitle, cmdArgs } = buildYtDlpArgs(media, downloadExt);
+
+                const showDlError = (errText) => {
+                    media._dlPending = false;
+                    if (reqSession !== PAGE_SESSION_ID) return;
+                    media._dlErrUntil = Date.now() + 2000;
+                    media._dlErrText = errText;
+                    scheduleRender();
+
+                    if (media._dlTimer) clearTimeout(media._dlTimer);
+                    media._dlTimer = setTimeout(() => {
+                        if (reqSession !== PAGE_SESSION_ID) return;
+                        media._dlErrUntil = 0;
+                        scheduleRender();
+                    }, 2000);
+                };
 
                 GM_xmlhttpRequest({
                     method: "POST",
                     url: "http://127.0.0.1:23333/",
+                    timeout: 5000,
                     data: JSON.stringify({
                         title: safeTitle,
                         cmdArgs: cmdArgs
@@ -1978,6 +2101,8 @@
                         "Content-Type": "application/json"
                     },
                     onload: function (response) {
+                        media._dlPending = false;
+                        if (reqSession !== PAGE_SESSION_ID) return;
                         if (response.status === 200) {
                             media._dlUntil = Date.now() + 500;
                             scheduleRender();
@@ -1985,33 +2110,21 @@
                             if (media._dlTimer) clearTimeout(media._dlTimer);
                             media._dlTimer = setTimeout(() => {
                                 media._dlUntil = 0;
+                                if (reqSession !== PAGE_SESSION_ID) return;
                                 scheduleRender();
                                 if (STATE.isPopupOpen) {
                                     togglePopup();
                                 }
                             }, 500);
                         } else {
-                            media._dlErrUntil = Date.now() + 2000;
-                            media._dlErrText = "异常";
-                            scheduleRender();
-
-                            if (media._dlTimer) clearTimeout(media._dlTimer);
-                            media._dlTimer = setTimeout(() => {
-                                media._dlErrUntil = 0;
-                                scheduleRender();
-                            }, 2000);
+                            showDlError("异常");
                         }
                     },
                     onerror: function () {
-                        media._dlErrUntil = Date.now() + 2000;
-                        media._dlErrText = "未连接";
-                        scheduleRender();
-
-                        if (media._dlTimer) clearTimeout(media._dlTimer);
-                        media._dlTimer = setTimeout(() => {
-                            media._dlErrUntil = 0;
-                            scheduleRender();
-                        }, 2000);
+                        showDlError("未连接");
+                    },
+                    ontimeout: function () {
+                        showDlError("超时");
                     }
                 });
             };
@@ -2127,10 +2240,14 @@
                 PAGE_SESSION_ID = Date.now();
                 PAGE_START_TIME = window.performance ? window.performance.now() : 0;
                 clearPendingQueues();
-                INFLIGHT_URLS.clear();
+                DOM_CACHE = new WeakMap();
+                INFLIGHT_KEYS.clear();
                 PARSED_MANIFEST_KEYS.clear();
                 FAILED_PROBE_KEYS.clear();
                 RETRY_SCHEDULED_KEYS.clear();
+                GLOBAL_EXTRACTED_TEXT_URLS.clear();
+                FORCE_M3U8_URLS.clear();
+                FORCE_MPD_URLS.clear();
                 SCANNED_SCRIPTS = new WeakSet();
                 lastBodyScanChildCount = -1;
                 STATE.mediaList = [];
