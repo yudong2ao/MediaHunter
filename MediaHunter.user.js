@@ -227,14 +227,14 @@
             this.length = this.data.length;
         }
         readBit() {
-            if (this.pos >= this.length) return 0;
+            if (this.pos >= this.length) throw new Error('BitReader EOF');
 
             if (this.bitPos === 0 && this.pos >= 2 &&
                 this.data[this.pos] === 0x03 &&
                 this.data[this.pos - 1] === 0x00 &&
                 this.data[this.pos - 2] === 0x00) {
                 this.pos++;
-                if (this.pos >= this.length) return 0;
+                if (this.pos >= this.length) throw new Error('BitReader EOF');
             }
 
             const bit = (this.data[this.pos] >> (7 - this.bitPos)) & 1;
@@ -245,26 +245,42 @@
             }
             return bit;
         }
-        readBits(n) { let val = 0; for (let i = 0; i < n; i++) val = (val << 1) | this.readBit(); return val; }
+        readBits(n) {
+            if (n < 0 || n > 32) throw new Error('BitReader invalid bit length');
+            let val = 0;
+            for (let i = 0; i < n; i++) val = (val << 1) | this.readBit();
+            return val;
+        }
         readUEG() {
             let zeroBits = -1;
-            for (let b = 0; !b; zeroBits++) b = this.readBit();
+            // 严格限制前导 0 位数并依赖 EOF 抛错退出，彻底杜绝假起始码或截断数据引发死循环
+            for (let b = 0; !b; ) {
+                zeroBits++;
+                if (zeroBits > 31) throw new Error('BitReader UEG overflow');
+                b = this.readBit();
+            }
             return (1 << zeroBits) - 1 + this.readBits(zeroBits);
         }
     }
 
     function extractResolutionFromTS(arrayBuffer) {
         const data = new Uint8Array(arrayBuffer);
+        let candidatesTried = 0;
+        const MAX_SPS_CANDIDATES = 32;
         for (let i = 0; i < data.length - 4; i++) {
             if (data[i] === 0x00 && data[i + 1] === 0x00 && data[i + 2] === 0x01 && (data[i + 3] & 0x1F) === 7) {
                 const spsStart = i + 3;
+                const searchLimit = Math.min(spsStart + 256, data.length - 3);
                 let spsEnd = -1;
-                for (let j = spsStart + 1; j < data.length - 3; j++) {
+                for (let j = spsStart + 1; j < searchLimit; j++) {
                     if (data[j] === 0x00 && data[j + 1] === 0x00 && (data[j + 2] === 0x01 || (data[j + 2] === 0x00 && data[j + 3] === 0x01))) {
                         spsEnd = j; break;
                     }
                 }
                 if (spsEnd === -1) spsEnd = Math.min(spsStart + 100, data.length);
+                // 合法 H.264 SPS 至少包含 NAL 头 + profile/constraints/level 等字节，过短必为假起始码
+                if (spsEnd - spsStart < 5) continue;
+                if (++candidatesTried > MAX_SPS_CANDIDATES) break;
 
                 try {
                     const br = new BitReader(data.slice(spsStart, spsEnd));
@@ -606,12 +622,17 @@
 
             if (!hasSegments && !isMaster) return inheritedMeta;
 
-            const tsBuffer = await fetchFirstTs(url, text);
-            if (tsBuffer) {
-                const res = extractResolutionFromTS(tsBuffer);
-                if (res && res.width && res.height) {
-                    inheritedMeta.width = res.width;
-                    inheritedMeta.height = res.height;
+            // 加密清单（非 NONE）或 fMP4 清单（#EXT-X-MAP）无法通过 H.264 TS SPS 解析，直接跳过首片下载与扫描
+            const isEncrypted = /#EXT-X-KEY:[^\r\n]*METHOD=(?!NONE\b)[A-Z0-9-]+/i.test(text);
+            const isFmp4Map = /#EXT-X-MAP:/i.test(text);
+            if (!isEncrypted && !isFmp4Map) {
+                const tsBuffer = await fetchFirstTs(url, text);
+                if (tsBuffer) {
+                    const res = extractResolutionFromTS(tsBuffer);
+                    if (res && res.width && res.height) {
+                        inheritedMeta.width = res.width;
+                        inheritedMeta.height = res.height;
+                    }
                 }
             }
 
