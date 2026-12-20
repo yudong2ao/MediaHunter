@@ -52,6 +52,7 @@
 
     let domScanTimer = null;
     let domScanCount = 0;
+    let urlCheckTimer = null;
     const MAX_DOM_SCANS = 60;
 
     const REGEX_IGNORE_URLS = /\.(ts|jpg|jpeg|png|gif|webp|bmp|css|js|woff|woff2|ttf|svg)(\?|$)|(\/segment\/)/i;
@@ -372,6 +373,23 @@
                 return { type: 'application/vnd.apple.mpegurl', ext: 'm3u8' };
             }
 
+            // 识别抖音/字节系无后缀 DASH/fMP4 分轨地址（如 /media-video-hvc1/、/media-audio-und-mp4a/）
+            const cleanContentType = contentType ? contentType.split(';')[0].trim().toLowerCase() : '';
+            const isBlockedContentType = cleanContentType && (
+                cleanContentType.startsWith('image/') ||
+                cleanContentType.startsWith('text/') ||
+                cleanContentType.startsWith('font/') ||
+                cleanContentType.includes('json')
+            );
+            if (!isBlockedContentType) {
+                if (/\/media-audio-[a-z0-9_-]+\/?$/i.test(path)) {
+                    return { type: 'audio/mp4', ext: 'm4a' };
+                }
+                if (/\/media-video-[a-z0-9_-]+\/?$/i.test(path)) {
+                    return { type: 'video/mp4', ext: 'mp4' };
+                }
+            }
+
             if (contentType) {
                 const type = contentType.split(';')[0].trim().toLowerCase();
                 if (type.startsWith('image/') || type.startsWith('text/') || type.startsWith('font/')) return null;
@@ -381,7 +399,28 @@
         return null;
     }
 
+    function getMediaDedupKey(url) {
+        if (!url) return '';
+        try {
+            const urlObj = new URL(url, document.baseURI);
+            // 仅对 douyinvod.com 分轨地址按对象路径去重，避免同轨多 CDN 节点重复刷屏
+            if (urlObj.hostname === 'douyinvod.com' || urlObj.hostname.endsWith('.douyinvod.com')) {
+                const match = urlObj.pathname.match(/\/video\/tos\/[^/]+\/([^/]+\/[^/]+\/media-(?:video|audio)-[^/?#]+)/i);
+                if (match) return `douyinvod:${match[1].toLowerCase()}`;
+            }
+        } catch (e) { }
+        return url;
+    }
+
     function getMediaType(format, url) {
+        // 优先识别明确的分轨路径标识，防止抖音音频轨因响应头 video/mp4 被误判为视频
+        if (url) {
+            try {
+                const path = new URL(url, document.baseURI).pathname;
+                if (/\/media-audio-[a-z0-9_-]+\/?$/i.test(path)) return 'audio';
+                if (/\/media-video-[a-z0-9_-]+\/?$/i.test(path)) return 'video';
+            } catch (e) { }
+        }
         if (format.type && format.type.includes('audio')) return 'audio';
         if (format.type && format.type.includes('video')) return 'video';
         if (url && (/-1-302\d{2}\.m4s/i.test(url) || /audio/i.test(url))) return 'audio';
@@ -575,7 +614,8 @@
         if (!media.id) media.id = Math.random().toString(36).substr(2, 9);
         if (!media.title) media.title = document.title || "未知媒体资源";
 
-        const existingIndex = STATE.mediaList.findIndex(m => m.url === media.url);
+        const dedupKey = getMediaDedupKey(media.url);
+        const existingIndex = STATE.mediaList.findIndex(m => getMediaDedupKey(m.url) === dedupKey);
 
         const checkShouldDrop = (m) => {
             if (m.isPageUrl) return false;
@@ -583,7 +623,8 @@
             const hasDuration = m.duration && m.duration > 0;
 
             if (m.type === 'audio') {
-                return !hasDuration;
+                // 过滤显示为 0:00 的超短界面音效，同时保留 1s 以上正常短音频
+                return !hasDuration || m.duration < 1;
             } else {
                 const hasResolution = m.resolution && m.resolution.trim() !== '';
 
@@ -1032,7 +1073,7 @@
             setTimeout(async () => {
                 if (PAGE_SESSION_ID !== sessionId) return;
 
-                const existing = STATE.mediaList.find(m => m.url === mediaItem.url);
+                const existing = STATE.mediaList.find(m => getMediaDedupKey(m.url) === getMediaDedupKey(mediaItem.url));
                 if (existing && existing.duration > 0) return;
 
                 let newDuration = 0;
@@ -1535,6 +1576,11 @@
         window.addEventListener('popstate', handleUrlChange);
         window.addEventListener('yt-navigate-finish', handleUrlChange);
         window.addEventListener('spfdone', handleUrlChange);
+
+        // 兜底检测 SPA 路由变化，避免油猴沙箱或框架提前缓存 pushState 导致切页漏重置
+        if (IS_TOP && !urlCheckTimer) {
+            urlCheckTimer = setInterval(handleUrlChange, 1000);
+        }
     }
 
     function init() {
