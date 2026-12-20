@@ -1,12 +1,13 @@
 // ==UserScript==
-// @name         MediaHunter 媒体猎手 (V8.3.9 分辨率同步与广告过滤优化)
+// @name         MediaHunter 媒体猎手 (V8.3.10 抖音分轨解析与主世界安全 Hook 优化)
 // @namespace    http://tampermonkey.net/
-// @version      8.3.9
-// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V8.3.9] 优化分辨率反向同步阈值与媒体广告过滤阈值。
+// @version      8.3.10
+// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V8.3.10] 接入安全主世界旁路 Hook（unsafeWindow/exportFunction），适配抖音无后缀分轨流与多 CDN 去重，增加时长匹配默认折叠 UI、超短音效过滤与 SPA 切页兜底。
 // @author       yudong2ao & Gemini
 // @match        *://*/*
 // @grant        GM_setClipboard
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @connect      *
 // @run-at       document-start
 // ==/UserScript==
@@ -18,8 +19,29 @@
         mediaList: [],
         isPopupOpen: false,
         hasButtonShown: false,
+        showOtherMedia: false,
         sniffedUrls: new Set()
     };
+
+    // 主世界 Hook 总开关：设为 false 可一键回退至纯沙箱 + PerformanceObserver 兜底模式
+    const ENABLE_PAGE_HOOK = true;
+    const PAGE_WIN = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
+    const MAX_CONCURRENT_SNIFFS = 6;
+    const MAX_TEXT_INSPECT_BYTES = 2 * 1024 * 1024;
+    const MAX_BINARY_SNIFF_BYTES = 512 * 1024;
+    let activeSniffCount = 0;
+    let ACTIVE_VIDEO_INFO = { duration: 0, width: 0, height: 0, updatedAt: 0 };
+    let spaHandlingInitialized = false;
+
+    // 兼容 Firefox XrayWrapper：向宿主页面传递回调函数时按需使用 exportFunction
+    function exportToPage(fn) {
+        if (typeof exportFunction === 'function') {
+            try {
+                return exportFunction(fn, PAGE_WIN);
+            } catch (e) { }
+        }
+        return fn;
+    }
 
     let ttPolicy;
     if (window.trustedTypes && window.trustedTypes.createPolicy) {
@@ -52,6 +74,7 @@
 
     let domScanTimer = null;
     let domScanCount = 0;
+    let urlCheckTimer = null;
     const MAX_DOM_SCANS = 60;
 
     const REGEX_IGNORE_URLS = /\.(ts|jpg|jpeg|png|gif|webp|bmp|css|js|woff|woff2|ttf|svg)(\?|$)|(\/segment\/)/i;
@@ -77,12 +100,12 @@
         #mh-float-btn:hover { transform: translateY(-2px); }
         .mh-logo-icon { display: flex; align-items: center; justify-content: center; margin-right: 4px !important; width: 14px !important; height: 14px !important; }
         #mh-float-btn span { font-size: 12px !important; font-weight: 500 !important; letter-spacing: 0.5px !important; line-height: 1 !important; color: #fff !important; margin: 0 !important; padding: 0 !important; }
-        #mh-popup { position: absolute; bottom: 0; right: 0; width: 296px; max-height: 253px; background: rgba(255, 255, 255, 1); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.15); display: none; flex-direction: column; overflow: hidden; }
+        #mh-popup { position: absolute; bottom: 0; right: 0; width: 296px; max-height: 293px; background: rgba(255, 255, 255, 1); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.15); display: none; flex-direction: column; overflow: hidden; }
         #mh-header { background: rgba(45, 33, 183, 1); height: 36px; padding: 0 12px; display: flex; justify-content: space-between; align-items: center; flex-shrink: 0; }
         #mh-header h3 { margin: 0 !important; padding: 0 !important; width: 136.38px; height: 18px; font-size: 13px !important; font-weight: 400 !important; letter-spacing: 0px !important; line-height: 17.84px !important; color: rgba(255, 255, 255, 1) !important; text-align: left !important; vertical-align: middle !important; white-space: nowrap !important; }
         #mh-close-btn { display: flex; align-items: center; justify-content: center; cursor: pointer; width: 16px !important; height: 16px !important; opacity: 0.8 !important; }
         #mh-close-btn:hover { opacity: 1 !important; }
-        #mh-content { max-height: 219px; overflow-x: hidden; overflow-y: auto; padding: 10px; }
+        #mh-content { max-height: 257px; overflow-x: hidden; overflow-y: auto; padding: 10px; }
         #mh-content::-webkit-scrollbar { width: 4px; }
         #mh-content::-webkit-scrollbar-thumb { background: #d1d1d1; border-radius: 2px; }
         .mh-card { width: 100%; height: 61px; margin-bottom: 8px; opacity: 1; border-radius: 6px; background: rgba(248, 249, 250, 1); display: flex; flex-direction: column; }
@@ -102,6 +125,11 @@
         .mh-btn-copy:hover { background: #dee2e6 !important; }
         .mh-btn-ytdlp { background: rgba(45, 33, 183, 0.8) !important; color: white !important; }
         .mh-btn-ytdlp:hover { filter: brightness(1.2) !important; }
+        .mh-fold-toggle { width: 100% !important; height: 28px !important; margin: 0 !important; padding: 0 10px !important; border: none !important; border-radius: 6px !important; background: rgba(236, 238, 242, 1) !important; color: #495057 !important; font-size: 11px !important; font-weight: 500 !important; font-family: inherit !important; line-height: 1 !important; cursor: pointer !important; display: flex !important; align-items: center !important; justify-content: center !important; gap: 4px !important; transition: background 0.2s ease, color 0.2s ease !important; outline: none !important; box-shadow: none !important; font-variant-numeric: tabular-nums !important; }
+        .mh-fold-toggle:hover { background: #dee2e6 !important; color: #212529 !important; }
+        .mh-fold-toggle:focus, .mh-fold-toggle:active { outline: none !important; box-shadow: none !important; }
+        .mh-fold-arrow { display: flex !important; align-items: center !important; justify-content: center !important; width: 10px !important; height: 10px !important; transition: transform 0.2s ease !important; }
+        .mh-fold-arrow.expanded { transform: rotate(180deg) !important; }
     `;
 
     const EXT_MAP = new Map([
@@ -372,6 +400,23 @@
                 return { type: 'application/vnd.apple.mpegurl', ext: 'm3u8' };
             }
 
+            // 识别抖音/字节系无后缀 DASH/fMP4 分轨地址（如 /media-video-hvc1/、/media-audio-und-mp4a/）
+            const cleanContentType = contentType ? contentType.split(';')[0].trim().toLowerCase() : '';
+            const isBlockedContentType = cleanContentType && (
+                cleanContentType.startsWith('image/') ||
+                cleanContentType.startsWith('text/') ||
+                cleanContentType.startsWith('font/') ||
+                cleanContentType.includes('json')
+            );
+            if (!isBlockedContentType) {
+                if (/\/media-audio-[a-z0-9_-]+\/?$/i.test(path)) {
+                    return { type: 'audio/mp4', ext: 'm4a' };
+                }
+                if (/\/media-video-[a-z0-9_-]+\/?$/i.test(path)) {
+                    return { type: 'video/mp4', ext: 'mp4' };
+                }
+            }
+
             if (contentType) {
                 const type = contentType.split(';')[0].trim().toLowerCase();
                 if (type.startsWith('image/') || type.startsWith('text/') || type.startsWith('font/')) return null;
@@ -381,7 +426,28 @@
         return null;
     }
 
+    function getMediaDedupKey(url) {
+        if (!url) return '';
+        try {
+            const urlObj = new URL(url, document.baseURI);
+            // 仅对 douyinvod.com 分轨地址按对象路径去重，避免同轨多 CDN 节点重复刷屏
+            if (urlObj.hostname === 'douyinvod.com' || urlObj.hostname.endsWith('.douyinvod.com')) {
+                const match = urlObj.pathname.match(/\/video\/tos\/[^/]+\/([^/]+\/[^/]+\/media-(?:video|audio)-[^/?#]+)/i);
+                if (match) return `douyinvod:${match[1].toLowerCase()}`;
+            }
+        } catch (e) { }
+        return url;
+    }
+
     function getMediaType(format, url) {
+        // 优先识别明确的分轨路径标识，防止抖音音频轨因响应头 video/mp4 被误判为视频
+        if (url) {
+            try {
+                const path = new URL(url, document.baseURI).pathname;
+                if (/\/media-audio-[a-z0-9_-]+\/?$/i.test(path)) return 'audio';
+                if (/\/media-video-[a-z0-9_-]+\/?$/i.test(path)) return 'video';
+            } catch (e) { }
+        }
         if (format.type && format.type.includes('audio')) return 'audio';
         if (format.type && format.type.includes('video')) return 'video';
         if (url && (/-1-302\d{2}\.m4s/i.test(url) || /audio/i.test(url))) return 'audio';
@@ -575,7 +641,8 @@
         if (!media.id) media.id = Math.random().toString(36).substr(2, 9);
         if (!media.title) media.title = document.title || "未知媒体资源";
 
-        const existingIndex = STATE.mediaList.findIndex(m => m.url === media.url);
+        const dedupKey = getMediaDedupKey(media.url);
+        const existingIndex = STATE.mediaList.findIndex(m => getMediaDedupKey(m.url) === dedupKey);
 
         const checkShouldDrop = (m) => {
             if (m.isPageUrl) return false;
@@ -583,7 +650,8 @@
             const hasDuration = m.duration && m.duration > 0;
 
             if (m.type === 'audio') {
-                return !hasDuration;
+                // 过滤显示为 0:00 的超短界面音效，同时保留 1s 以上正常短音频
+                return !hasDuration || m.duration < 1;
             } else {
                 const hasResolution = m.resolution && m.resolution.trim() !== '';
 
@@ -663,8 +731,26 @@
         }, { timeout: 2000 });
     }
 
+    function updateActiveVideoInfo(duration, width, height, fromIframe = false) {
+        if (!duration || !isFinite(duration) || duration <= 0) return;
+        const area = (width || 0) * (height || 0);
+        const prevArea = (ACTIVE_VIDEO_INFO.width || 0) * (ACTIVE_VIDEO_INFO.height || 0);
+        const isStale = Date.now() - ACTIVE_VIDEO_INFO.updatedAt > 5000;
+        if (fromIframe && !isStale && area < prevArea) return;
+
+        const durChanged = Math.abs((ACTIVE_VIDEO_INFO.duration || 0) - duration) > 1;
+        ACTIVE_VIDEO_INFO = {
+            duration: duration,
+            width: width || 0,
+            height: height || 0,
+            updatedAt: Date.now()
+        };
+        if (durChanged) scheduleRender();
+    }
+
     function syncDomRes(activeRes, activeWidth, activeHeight, activeDuration) {
         if (!activeRes || !activeDuration || activeDuration <= 0) return;
+        updateActiveVideoInfo(activeDuration, activeWidth, activeHeight, true);
         let videos = STATE.mediaList.filter(m => m.type === 'video' && !m.isPageUrl);
 
         // 筛选出所有与当前正在播放的媒体时长相近（相差在 1 秒以内）的已嗅探资源
@@ -707,7 +793,9 @@
         mediaElements.forEach(el => {
             if (el.tagName === 'VIDEO' && el.videoWidth && el.videoHeight) {
                 let area = el.videoWidth * el.videoHeight;
-                if (area > maxArea) {
+                const isBetterArea = area > maxArea;
+                const isSameAreaPlaying = area === maxArea && activeVideoEl && activeVideoEl.paused && !el.paused;
+                if (isBetterArea || isSameAreaPlaying) {
                     maxArea = area;
                     activeVideoEl = el;
                 }
@@ -783,9 +871,10 @@
             let activeRes = getResolution(activeVideoEl.videoWidth, activeVideoEl.videoHeight);
             let activeWidth = activeVideoEl.videoWidth;
             let activeHeight = activeVideoEl.videoHeight;
-            let activeDuration = activeVideoEl.duration || 0;
+            let activeDuration = (isFinite(activeVideoEl.duration) && activeVideoEl.duration > 0) ? activeVideoEl.duration : 0;
 
             if (IS_TOP) {
+                if (activeDuration > 0) updateActiveVideoInfo(activeDuration, activeWidth, activeHeight, false);
                 syncDomRes(activeRes, activeWidth, activeHeight, activeDuration);
             } else {
                 window.top.postMessage({ type: 'MH_SYNC_DOM_RES', resolution: activeRes, width: activeWidth, height: activeHeight, duration: activeDuration }, '*');
@@ -807,195 +896,316 @@
     }
 
     function setupNetworkSniffing() {
-        const originalFetch = window.fetch;
-        window.fetch = async function (input, init) {
-            const reqSession = PAGE_SESSION_ID;
-            const url = (typeof input === 'string') ? input : (input instanceof Request ? input.url : '');
-
-            try {
-                const response = await originalFetch.apply(this, arguments);
-                const clone = response.clone();
-                const contentType = clone.headers ? clone.headers.get('content-type') : '';
-
-                const contentLength = clone.headers ? clone.headers.get('content-length') : null;
-                // 大文件快速登记通道：若明确大于 3MB，说明必定非M3U8/MPD索引文本，直接放行登记以避免多余特征匹配
-                if (contentLength && parseInt(contentLength, 10) > 3 * 1024 * 1024) {
-                    checkNetworkResource(url, contentType, reqSession);
-                    return response;
-                }
-
-                const isManifest = url.includes('.m3u8') || url.includes('.mpd') || (contentType && (contentType.includes('mpegurl') || contentType.includes('application/x-mpegurl') || contentType.includes('dash+xml')));
-                const isTextOrJson = contentType && (contentType.includes('json') || contentType.includes('text'));
-
-                if (isManifest || isTextOrJson) {
-                    // 若原本就是流媒体格式或文本/JSON，完整读取文本并处理（用于提取网页或JSON接口中隐藏的媒体链接）
-                    clone.text().then(text => {
-                        if (text && typeof text === 'string') {
-                            const trimmed = text.trim();
-                            if (trimmed.startsWith('#EXTM3U')) {
-                                FORCE_M3U8_URLS.add(url);
-                            } else if (trimmed.includes('<MPD') || trimmed.includes('<Period')) {
-                                FORCE_MPD_URLS.add(url);
-                            }
-                        }
-
-                        if (url.includes('.m3u8') || FORCE_M3U8_URLS.has(url) || url.includes('.mpd') || FORCE_MPD_URLS.has(url)) {
-                            if (INTERCEPTED_TEXTS.size >= MAX_INTERCEPT_CACHE) {
-                                INTERCEPTED_TEXTS.delete(INTERCEPTED_TEXTS.keys().next().value);
-                            }
-                            INTERCEPTED_TEXTS.set(url, text);
-                        }
-                        checkNetworkResource(url, contentType, reqSession);
-                        extractUrlsFromTextAsync(text, reqSession, true);
-                    }).catch(() => {
-                        checkNetworkResource(url, contentType, reqSession);
-                    });
-                } else {
-                    // 对可疑被伪装的资源进行 1KB 流式响应特征检测，以节省带宽和内存消耗
-                    sniffStreamSignature(clone).then(headerText => {
-                        if (headerText) {
-                            const isM3u8Sig = headerText.includes('#EXTM3U');
-                            const isMpdSig = headerText.includes('<MPD') || headerText.includes('<Period');
-
-                            if (isM3u8Sig || isMpdSig) {
-                                if (isM3u8Sig) FORCE_M3U8_URLS.add(url);
-                                if (isMpdSig) FORCE_MPD_URLS.add(url);
-
-                                // 异步获取该资源的完整内容用于解析和文本提取
-                                requestText(url).then(fullText => {
-                                    if (fullText) {
-                                        if (INTERCEPTED_TEXTS.size >= MAX_INTERCEPT_CACHE) {
-                                            INTERCEPTED_TEXTS.delete(INTERCEPTED_TEXTS.keys().next().value);
-                                        }
-                                        INTERCEPTED_TEXTS.set(url, fullText);
-                                        extractUrlsFromTextAsync(fullText, reqSession, true);
-                                    }
-                                    checkNetworkResource(url, contentType, reqSession);
-                                }).catch(() => {
-                                    checkNetworkResource(url, contentType, reqSession);
-                                });
-                                return;
-                            }
-                        }
-                        // 匹配失败或读取异常，则作为常规网络资源直接检测（会被过滤机制忽略）
-                        checkNetworkResource(url, contentType, reqSession);
-                    }).catch(() => {
-                        checkNetworkResource(url, contentType, reqSession);
-                    });
-                }
-
-                return response;
-            } catch (e) { throw e; }
+        const cacheInterceptedText = (url, text) => {
+            if (!url || !text) return;
+            if (INTERCEPTED_TEXTS.size >= MAX_INTERCEPT_CACHE) {
+                INTERCEPTED_TEXTS.delete(INTERCEPTED_TEXTS.keys().next().value);
+            }
+            INTERCEPTED_TEXTS.set(url, text);
         };
 
-        const originalXHROpen = XMLHttpRequest.prototype.open;
-        const originalXHRSend = XMLHttpRequest.prototype.send;
-        XMLHttpRequest.prototype.open = function (method, url) {
-            this._url = url;
-            this._reqSession = PAGE_SESSION_ID;
-            return originalXHROpen.apply(this, arguments);
+        const markManifestSignature = (url, text) => {
+            if (!url || !text || typeof text !== 'string') return false;
+            const head = text.slice(0, 4096).trimStart();
+            if (head.startsWith('#EXTM3U')) {
+                FORCE_M3U8_URLS.add(url);
+                return true;
+            }
+            if (head.includes('<MPD') || head.includes('<Period')) {
+                FORCE_MPD_URLS.add(url);
+                return true;
+            }
+            return false;
         };
-        XMLHttpRequest.prototype.send = function (body) {
-            this.addEventListener('readystatechange', function () {
-                if (this.readyState === 4) {
-                    const contentType = this.getResponseHeader('content-type') || '';
-                    const url = this.responseURL || this._url;
 
-                    try {
-                        const contentLength = this.getResponseHeader('content-length');
-                        // 大文件快速放行通道
-                        if (contentLength && parseInt(contentLength, 10) > 3 * 1024 * 1024) {
-                            checkNetworkResource(url, contentType, this._reqSession);
-                            return;
-                        }
+        const extractFetchUrl = (input) => {
+            if (typeof input === 'string') return input;
+            if (input && typeof input.url === 'string') return input.url;
+            if (input && typeof input.href === 'string') return input.href;
+            return '';
+        };
 
-                        const isManifest = url.includes('.m3u8') || url.includes('.mpd') || (contentType && (contentType.includes('mpegurl') || contentType.includes('application/x-mpegurl') || contentType.includes('dash+xml')));
-                        const isTextOrJson = contentType && (contentType.includes('json') || contentType.includes('text'));
+        const isSkippableContentType = (cleanCT) => {
+            if (!cleanCT) return false;
+            return cleanCT === 'text/event-stream' ||
+                cleanCT.startsWith('font/') ||
+                cleanCT === 'text/css' ||
+                cleanCT.includes('javascript') ||
+                cleanCT === 'application/wasm';
+        };
 
-                        if (isManifest || isTextOrJson) {
-                            if (this.responseType === '' || this.responseType === 'text') {
-                                if (this.responseText) {
-                                    if (typeof this.responseText === 'string') {
-                                        const trimmed = this.responseText.trim();
-                                        if (trimmed.startsWith('#EXTM3U')) {
-                                            FORCE_M3U8_URLS.add(url);
-                                        } else if (trimmed.includes('<MPD') || trimmed.includes('<Period')) {
-                                            FORCE_MPD_URLS.add(url);
-                                        }
-                                    }
+        const isDirectMediaContentType = (cleanCT) => {
+            return cleanCT.startsWith('video/') || cleanCT.startsWith('audio/');
+        };
 
-                                    if (url.includes('.m3u8') || FORCE_M3U8_URLS.has(url) || url.includes('.mpd') || FORCE_MPD_URLS.has(url)) {
-                                        if (INTERCEPTED_TEXTS.size >= MAX_INTERCEPT_CACHE) {
-                                            INTERCEPTED_TEXTS.delete(INTERCEPTED_TEXTS.keys().next().value);
-                                        }
-                                        INTERCEPTED_TEXTS.set(url, this.responseText);
-                                    }
-                                    checkNetworkResource(url, contentType, this._reqSession);
-                                    extractUrlsFromTextAsync(this.responseText, this._reqSession, true);
-                                } else {
-                                    checkNetworkResource(url, contentType, this._reqSession);
-                                }
-                            } else if (this.responseType === 'json' && this.response) {
-                                checkNetworkResource(url, contentType, this._reqSession);
-                                extractUrlsFromTextAsync(JSON.stringify(this.response), this._reqSession, true);
-                            } else if (this.responseType === 'arraybuffer' && this.response) {
-                                try {
-                                    const decoder = new TextDecoder("utf-8");
-                                    const text = decoder.decode(this.response);
-                                    if (text) {
-                                        const trimmed = text.trim();
-                                        if (trimmed.startsWith('#EXTM3U')) {
-                                            FORCE_M3U8_URLS.add(url);
-                                        } else if (trimmed.includes('<MPD') || trimmed.includes('<Period')) {
-                                            FORCE_MPD_URLS.add(url);
-                                        }
+        const isManifestRequest = (url, cleanCT) => {
+            const lowerUrl = url.toLowerCase();
+            return lowerUrl.includes('.m3u8') ||
+                lowerUrl.includes('.mpd') ||
+                cleanCT.includes('mpegurl') ||
+                cleanCT.includes('dash+xml');
+        };
 
-                                        if (url.includes('.m3u8') || FORCE_M3U8_URLS.has(url) || url.includes('.mpd') || FORCE_MPD_URLS.has(url)) {
-                                            if (INTERCEPTED_TEXTS.size >= MAX_INTERCEPT_CACHE) {
-                                                INTERCEPTED_TEXTS.delete(INTERCEPTED_TEXTS.keys().next().value);
-                                            }
-                                            INTERCEPTED_TEXTS.set(url, text);
-                                        }
-                                        checkNetworkResource(url, contentType, this._reqSession);
-                                        extractUrlsFromTextAsync(text, this._reqSession, true);
-                                    } else {
-                                        checkNetworkResource(url, contentType, this._reqSession);
-                                    }
-                                } catch (err) {
-                                    checkNetworkResource(url, contentType, this._reqSession);
-                                }
-                            } else {
-                                checkNetworkResource(url, contentType, this._reqSession);
-                            }
-                        } else {
-                            // 对原本不是Manifest或Text/Json的可疑伪装资源（如伪装成图片的XHR请求）进行同步前 1KB 字节的特征匹配
-                            if ((this.responseType === '' || this.responseType === 'text') && this.responseText) {
-                                const headerText = this.responseText.substring(0, 1024);
-                                const isM3u8Sig = headerText.includes('#EXTM3U');
-                                const isMpdSig = headerText.includes('<MPD') || headerText.includes('<Period');
+        const isTextOrJsonContentType = (cleanCT) => {
+            if (!cleanCT || isSkippableContentType(cleanCT)) return false;
+            return cleanCT.includes('json') || cleanCT.startsWith('text/');
+        };
 
-                                if (isM3u8Sig || isMpdSig) {
-                                    if (isM3u8Sig) FORCE_M3U8_URLS.add(url);
-                                    if (isMpdSig) FORCE_MPD_URLS.add(url);
+        const isIgnorableNonHttpUrl = (url) => {
+            return !url || /^(?:data|blob|chrome-extension|moz-extension):/i.test(url);
+        };
 
-                                    if (INTERCEPTED_TEXTS.size >= MAX_INTERCEPT_CACHE) {
-                                        INTERCEPTED_TEXTS.delete(INTERCEPTED_TEXTS.keys().next().value);
-                                    }
-                                    INTERCEPTED_TEXTS.set(url, this.responseText);
-                                    checkNetworkResource(url, contentType, this._reqSession);
-                                    extractUrlsFromTextAsync(this.responseText, this._reqSession, true);
+        // 主世界安全旁路挂载：优先挂到 unsafeWindow，失败时自动降级到沙箱与 PerformanceObserver
+        const targetWin = ENABLE_PAGE_HOOK ? PAGE_WIN : window;
+
+        try {
+            const originalFetch = targetWin.fetch;
+            if (typeof originalFetch === 'function') {
+                const fetchNoop = exportToPage(() => { });
+                const wrappedFetch = function (input, init) {
+                    const reqSession = PAGE_SESSION_ID;
+                    const rawUrl = extractFetchUrl(input);
+                    // 立即透传宿主原生 fetch 与 Promise，绝不阻塞或篡改返回/异常行为
+                    const promise = originalFetch.apply(this, arguments);
+
+                    if (promise && typeof promise.then === 'function') {
+                        const onFulfilled = exportToPage((response) => {
+                            try {
+                                if (!response) return;
+                                const status = response.status || 0;
+                                const resType = response.type || '';
+                                if (resType === 'opaque' || resType === 'opaqueredirect' || status < 200 || status >= 300 || status === 204) {
                                     return;
                                 }
-                            }
-                            checkNetworkResource(url, contentType, this._reqSession);
-                        }
-                    } catch (e) {
-                        checkNetworkResource(url, contentType, this._reqSession);
+
+                                const url = String(response.url || rawUrl || '');
+                                if (isIgnorableNonHttpUrl(url)) return;
+
+                                const headers = response.headers;
+                                const rawCT = (headers && typeof headers.get === 'function') ? (headers.get('content-type') || '') : '';
+                                const cleanCT = rawCT.split(';')[0].trim().toLowerCase();
+                                if (isSkippableContentType(cleanCT)) return;
+
+                                const rawCL = (headers && typeof headers.get === 'function') ? headers.get('content-length') : null;
+                                const contentLen = rawCL ? (parseInt(rawCL, 10) || 0) : 0;
+
+                                // 音视频直链、206 分片或大文件快速登记通道：零 clone、零内存拷贝
+                                if (status === 206 || isDirectMediaContentType(cleanCT) || contentLen > 3 * 1024 * 1024) {
+                                    checkNetworkResource(url, cleanCT, reqSession);
+                                    return;
+                                }
+
+                                if (!response.body || typeof response.clone !== 'function') {
+                                    checkNetworkResource(url, cleanCT, reqSession);
+                                    return;
+                                }
+
+                                const isManifest = isManifestRequest(url, cleanCT);
+                                const isTextOrJson = isTextOrJsonContentType(cleanCT);
+
+                                if (isManifest || isTextOrJson) {
+                                    // 仅对合理体积的 Manifest / 文本 / JSON 响应进行全文克隆解析
+                                    if (contentLen > MAX_TEXT_INSPECT_BYTES) {
+                                        checkNetworkResource(url, cleanCT, reqSession);
+                                        return;
+                                    }
+                                    let clone;
+                                    try {
+                                        clone = response.clone();
+                                    } catch (e) {
+                                        checkNetworkResource(url, cleanCT, reqSession);
+                                        return;
+                                    }
+                                    clone.text().then(text => {
+                                        if (text && typeof text === 'string' && text.length <= MAX_TEXT_INSPECT_BYTES) {
+                                            const hitSig = markManifestSignature(url, text);
+                                            const lowerUrl = url.toLowerCase();
+                                            if (hitSig || lowerUrl.includes('.m3u8') || FORCE_M3U8_URLS.has(url) || lowerUrl.includes('.mpd') || FORCE_MPD_URLS.has(url)) {
+                                                cacheInterceptedText(url, text);
+                                            }
+                                            checkNetworkResource(url, cleanCT, reqSession);
+                                            extractUrlsFromTextAsync(text, reqSession, true);
+                                        } else {
+                                            checkNetworkResource(url, cleanCT, reqSession);
+                                        }
+                                    }).catch(() => {
+                                        checkNetworkResource(url, cleanCT, reqSession);
+                                    });
+                                } else {
+                                    // 对可疑小体积无后缀/二进制/伪装图片响应执行受控并发的 1KB 内容透视
+                                    const canSniff = activeSniffCount < MAX_CONCURRENT_SNIFFS &&
+                                        (cleanCT === '' || cleanCT === 'application/octet-stream' || cleanCT === 'binary/octet-stream' ||
+                                            (cleanCT.startsWith('image/') && contentLen > 0 && contentLen <= MAX_BINARY_SNIFF_BYTES)) &&
+                                        contentLen <= MAX_BINARY_SNIFF_BYTES;
+
+                                    if (!canSniff) {
+                                        checkNetworkResource(url, cleanCT, reqSession);
+                                        return;
+                                    }
+
+                                    let clone;
+                                    try {
+                                        clone = response.clone();
+                                    } catch (e) {
+                                        checkNetworkResource(url, cleanCT, reqSession);
+                                        return;
+                                    }
+
+                                    activeSniffCount++;
+                                    sniffStreamSignature(clone).then(headerText => {
+                                        if (headerText && markManifestSignature(url, headerText)) {
+                                            requestText(url).then(fullText => {
+                                                if (fullText) {
+                                                    cacheInterceptedText(url, fullText);
+                                                    extractUrlsFromTextAsync(fullText, reqSession, true);
+                                                }
+                                                checkNetworkResource(url, cleanCT, reqSession);
+                                            }).catch(() => {
+                                                checkNetworkResource(url, cleanCT, reqSession);
+                                            });
+                                            return;
+                                        }
+                                        checkNetworkResource(url, cleanCT, reqSession);
+                                    }).catch(() => {
+                                        checkNetworkResource(url, cleanCT, reqSession);
+                                    }).finally(() => {
+                                        activeSniffCount = Math.max(0, activeSniffCount - 1);
+                                    });
+                                }
+                            } catch (e) { }
+                        });
+                        try {
+                            promise.then(onFulfilled, fetchNoop);
+                        } catch (e) { }
                     }
-                }
-            });
-            return originalXHRSend.apply(this, arguments);
-        };
+
+                    return promise;
+                };
+                targetWin.fetch = exportToPage(wrappedFetch);
+            }
+        } catch (e) {
+            console.warn("MediaHunter: fetch hook skipped", e);
+        }
+
+        try {
+            const xhrCtor = targetWin.XMLHttpRequest;
+            const xhrProto = xhrCtor && xhrCtor.prototype;
+            if (xhrProto && typeof xhrProto.open === 'function' && typeof xhrProto.send === 'function') {
+                const originalXHROpen = xhrProto.open;
+                const originalXHRSend = xhrProto.send;
+                const xhrMetaMap = new WeakMap();
+
+                xhrProto.open = exportToPage(function (method, url) {
+                    try {
+                        const prev = xhrMetaMap.get(this) || { listenerAdded: false };
+                        prev.url = (url == null) ? '' : String(url);
+                        prev.reqSession = PAGE_SESSION_ID;
+                        xhrMetaMap.set(this, prev);
+                    } catch (e) { }
+                    return originalXHROpen.apply(this, arguments);
+                });
+
+                xhrProto.send = exportToPage(function (body) {
+                    try {
+                        const meta = xhrMetaMap.get(this) || { url: '', reqSession: PAGE_SESSION_ID, listenerAdded: false };
+                        if (!meta.listenerAdded) {
+                            meta.listenerAdded = true;
+                            xhrMetaMap.set(this, meta);
+                            const onReadyState = exportToPage(function () {
+                                try {
+                                    if (this.readyState !== 4) return;
+                                    const status = this.status || 0;
+                                    if (status < 200 || status >= 300 || status === 204) return;
+
+                                    const curMeta = xhrMetaMap.get(this);
+                                    const url = String(this.responseURL || (curMeta && curMeta.url) || '');
+                                    if (isIgnorableNonHttpUrl(url)) return;
+
+                                    const rawCT = this.getResponseHeader('content-type') || '';
+                                    const cleanCT = rawCT.split(';')[0].trim().toLowerCase();
+                                    if (isSkippableContentType(cleanCT)) return;
+
+                                    const rawCL = this.getResponseHeader('content-length');
+                                    const contentLen = rawCL ? (parseInt(rawCL, 10) || 0) : 0;
+                                    const reqSession = (curMeta && curMeta.reqSession) || PAGE_SESSION_ID;
+
+                                    // 音视频直链、206 分片、大文件与 blob 响应快速放行：禁止暴力文本解码
+                                    if (status === 206 || isDirectMediaContentType(cleanCT) || contentLen > 3 * 1024 * 1024 || this.responseType === 'blob') {
+                                        checkNetworkResource(url, cleanCT, reqSession);
+                                        return;
+                                    }
+
+                                    const isManifest = isManifestRequest(url, cleanCT);
+                                    const isTextOrJson = isTextOrJsonContentType(cleanCT);
+                                    const lowerUrl = url.toLowerCase();
+
+                                    if (isManifest || isTextOrJson) {
+                                        if (contentLen > MAX_TEXT_INSPECT_BYTES) {
+                                            checkNetworkResource(url, cleanCT, reqSession);
+                                            return;
+                                        }
+                                        if (this.responseType === '' || this.responseType === 'text') {
+                                            const text = this.responseText;
+                                            if (text && typeof text === 'string' && text.length <= MAX_TEXT_INSPECT_BYTES) {
+                                                const hitSig = markManifestSignature(url, text);
+                                                if (hitSig || lowerUrl.includes('.m3u8') || FORCE_M3U8_URLS.has(url) || lowerUrl.includes('.mpd') || FORCE_MPD_URLS.has(url)) {
+                                                    cacheInterceptedText(url, text);
+                                                }
+                                                checkNetworkResource(url, cleanCT, reqSession);
+                                                extractUrlsFromTextAsync(text, reqSession, true);
+                                            } else {
+                                                checkNetworkResource(url, cleanCT, reqSession);
+                                            }
+                                        } else if (this.responseType === 'json' && this.response) {
+                                            checkNetworkResource(url, cleanCT, reqSession);
+                                            try {
+                                                const jsonText = JSON.stringify(this.response);
+                                                if (jsonText && jsonText.length <= MAX_TEXT_INSPECT_BYTES) {
+                                                    extractUrlsFromTextAsync(jsonText, reqSession, true);
+                                                }
+                                            } catch (err) { }
+                                        } else if (this.responseType === 'arraybuffer' && this.response && this.response.byteLength <= MAX_BINARY_SNIFF_BYTES) {
+                                            try {
+                                                const text = new TextDecoder("utf-8").decode(this.response);
+                                                if (text) {
+                                                    const hitSig = markManifestSignature(url, text);
+                                                    if (hitSig || lowerUrl.includes('.m3u8') || FORCE_M3U8_URLS.has(url) || lowerUrl.includes('.mpd') || FORCE_MPD_URLS.has(url)) {
+                                                        cacheInterceptedText(url, text);
+                                                    }
+                                                    checkNetworkResource(url, cleanCT, reqSession);
+                                                    extractUrlsFromTextAsync(text, reqSession, true);
+                                                } else {
+                                                    checkNetworkResource(url, cleanCT, reqSession);
+                                                }
+                                            } catch (err) {
+                                                checkNetworkResource(url, cleanCT, reqSession);
+                                            }
+                                        } else {
+                                            checkNetworkResource(url, cleanCT, reqSession);
+                                        }
+                                    } else {
+                                        if ((this.responseType === '' || this.responseType === 'text') && this.responseText && this.responseText.length <= MAX_TEXT_INSPECT_BYTES) {
+                                            const headerText = this.responseText.substring(0, 1024);
+                                            if (markManifestSignature(url, headerText)) {
+                                                cacheInterceptedText(url, this.responseText);
+                                                checkNetworkResource(url, cleanCT, reqSession);
+                                                extractUrlsFromTextAsync(this.responseText, reqSession, true);
+                                                return;
+                                            }
+                                        }
+                                        checkNetworkResource(url, cleanCT, reqSession);
+                                    }
+                                } catch (e) { }
+                            });
+                            this.addEventListener('readystatechange', onReadyState);
+                        }
+                    } catch (e) { }
+                    return originalXHRSend.apply(this, arguments);
+                });
+            }
+        } catch (e) {
+            console.warn("MediaHunter: XHR hook skipped", e);
+        }
 
         if (window.PerformanceObserver) {
             try {
@@ -1032,7 +1242,7 @@
             setTimeout(async () => {
                 if (PAGE_SESSION_ID !== sessionId) return;
 
-                const existing = STATE.mediaList.find(m => m.url === mediaItem.url);
+                const existing = STATE.mediaList.find(m => getMediaDedupKey(m.url) === getMediaDedupKey(mediaItem.url));
                 if (existing && existing.duration > 0) return;
 
                 let newDuration = 0;
@@ -1262,8 +1472,10 @@
         STATE.isPopupOpen = !STATE.isPopupOpen;
         btn.style.display = STATE.isPopupOpen ? 'none' : 'flex';
         popup.style.display = STATE.isPopupOpen ? 'flex' : 'none';
-        if (STATE.isPopupOpen) scheduleRender();
-        else updateButtonVisibility();
+        if (STATE.isPopupOpen) {
+            scanDOM();
+            scheduleRender();
+        } else updateButtonVisibility();
     }
 
     function scheduleRender() {
@@ -1275,17 +1487,38 @@
         });
     }
 
-    function renderCards() {
-        const container = shadowRoot ? shadowRoot.getElementById('mh-content') : null;
-        if (!container) return;
+    // 基于主播放器时长匹配拆分主结果与其他干扰项（仅渲染层折叠，不删除底层数据）
+    function partitionDisplayMedia(displayList) {
+        const activeDuration = ACTIVE_VIDEO_INFO.duration || 0;
+        if (!activeDuration || activeDuration <= 0 || displayList.length <= 1) {
+            return { primaryList: displayList, otherList: [] };
+        }
 
-        const displayList = getRenderableMedia();
+        const isMatched = (m) => m.duration > 0 && Math.abs(m.duration - activeDuration) <= 1.5;
+        const hasMatched = displayList.some(m => !m.isPageUrl && isMatched(m));
+        if (!hasMatched) {
+            return { primaryList: displayList, otherList: [] };
+        }
 
+        const primaryList = [];
+        const otherList = [];
+        displayList.forEach(m => {
+            const isUnparsedMainStream = (m.ext === 'm3u8' || m.ext === 'mpd') && (!m.duration || m.duration <= 0);
+            if (m.isPageUrl || isMatched(m) || isUnparsedMainStream) {
+                primaryList.push(m);
+            } else {
+                otherList.push(m);
+            }
+        });
+        return { primaryList, otherList };
+    }
+
+    function sortMediaList(list) {
         const pageList = [];
         const m3u8List = [];
         const normalList = [];
 
-        displayList.forEach(media => {
+        list.forEach(media => {
             if (media.isPageUrl) {
                 pageList.push(media);
             } else if (media.ext === 'm3u8' || media.ext === 'mpd') {
@@ -1295,10 +1528,22 @@
             }
         });
 
-        const sortedList = [...pageList, ...m3u8List, ...normalList];
+        return [...pageList, ...m3u8List, ...normalList];
+    }
+
+    function renderCards() {
+        const container = shadowRoot ? shadowRoot.getElementById('mh-content') : null;
+        if (!container) return;
+
+        const displayList = getRenderableMedia();
+        const { primaryList, otherList } = partitionDisplayMedia(displayList);
+        const visibleList = (otherList.length > 0 && STATE.showOtherMedia)
+            ? [...sortMediaList(primaryList), ...sortMediaList(otherList)]
+            : sortMediaList(primaryList);
+
         const fragment = document.createDocumentFragment();
 
-        sortedList.forEach(media => {
+        visibleList.forEach(media => {
             const card = document.createElement('div');
             card.className = media.isPageUrl ? 'mh-card mh-card-page' : 'mh-card';
             const icon = media.type === 'video' ? ICONS.video : ICONS.audio;
@@ -1443,6 +1688,24 @@
             fragment.appendChild(card);
         });
 
+        if (otherList.length > 0) {
+            const toggleBtn = document.createElement('button');
+            toggleBtn.type = 'button';
+            toggleBtn.className = 'mh-fold-toggle';
+            const arrowCls = STATE.showOtherMedia ? 'mh-fold-arrow expanded' : 'mh-fold-arrow';
+            const label = STATE.showOtherMedia
+                ? `收起其他 ${otherList.length} 项`
+                : `显示其他 ${otherList.length} 项`;
+            toggleBtn.innerHTML = safeHTML(
+                `<span>${label}</span><span class="${arrowCls}"><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2 3.5L5 6.5L8 3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`
+            );
+            toggleBtn.onclick = () => {
+                STATE.showOtherMedia = !STATE.showOtherMedia;
+                scheduleRender();
+            };
+            fragment.appendChild(toggleBtn);
+        }
+
         container.textContent = '';
         container.appendChild(fragment);
     }
@@ -1480,6 +1743,9 @@
     };
 
     function setupSPAHandling() {
+        if (spaHandlingInitialized) return;
+        spaHandlingInitialized = true;
+
         let lastUrl = window.location.href;
 
         const handleUrlChange = () => {
@@ -1499,8 +1765,10 @@
                 PAGE_SESSION_ID = Date.now();
                 PAGE_START_TIME = window.performance ? window.performance.now() : 0;
                 STATE.mediaList = [];
+                STATE.showOtherMedia = false;
                 STATE.sniffedUrls.clear();
                 INTERCEPTED_TEXTS.clear();
+                ACTIVE_VIDEO_INFO = { duration: 0, width: 0, height: 0, updatedAt: 0 };
 
                 if (IS_TOP && isKnownYtDlpSite()) {
                     addMedia({
@@ -1518,24 +1786,41 @@
             }
         };
 
-        const originalPushState = history.pushState;
-        history.pushState = function () {
-            const ret = originalPushState.apply(this, arguments);
-            handleUrlChange();
-            return ret;
-        };
-
-        const originalReplaceState = history.replaceState;
-        history.replaceState = function () {
-            const ret = originalReplaceState.apply(this, arguments);
-            handleUrlChange();
-            return ret;
-        };
+        const targetWin = ENABLE_PAGE_HOOK ? PAGE_WIN : window;
+        try {
+            const targetHistory = targetWin.history;
+            if (targetHistory && typeof targetHistory.pushState === 'function') {
+                const originalPushState = targetHistory.pushState;
+                targetHistory.pushState = exportToPage(function () {
+                    const ret = originalPushState.apply(this, arguments);
+                    try { handleUrlChange(); } catch (e) { }
+                    return ret;
+                });
+            }
+            if (targetHistory && typeof targetHistory.replaceState === 'function') {
+                const originalReplaceState = targetHistory.replaceState;
+                targetHistory.replaceState = exportToPage(function () {
+                    const ret = originalReplaceState.apply(this, arguments);
+                    try { handleUrlChange(); } catch (e) { }
+                    return ret;
+                });
+            }
+        } catch (e) {
+            console.warn("MediaHunter: history hook skipped", e);
+        }
 
         window.addEventListener('popstate', handleUrlChange);
         window.addEventListener('yt-navigate-finish', handleUrlChange);
         window.addEventListener('spfdone', handleUrlChange);
+
+        // 兜底检测 SPA 路由变化，避免框架提前缓存 pushState 导致切页漏重置
+        if (IS_TOP && !urlCheckTimer) {
+            urlCheckTimer = setInterval(handleUrlChange, 1000);
+        }
     }
+
+    // 在 document-start 尽早挂载 SPA 路由监听，抢在宿主框架缓存 pushState 之前生效
+    setupSPAHandling();
 
     function init() {
         setupSPAHandling();
