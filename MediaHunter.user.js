@@ -2085,15 +2085,34 @@
         });
     };
 
+    // 规范化路由键：保留 origin + pathname + search，仅在 #/ 或 #!/ Hash 路由时保留 hash，
+    // 忽略 #show-related 等页内锚点与状态片段变化，避免误清空已嗅探资源
+    function getRouteKey(rawUrl) {
+        try {
+            const u = new URL(rawUrl, window.location.href);
+            const hash = u.hash || '';
+            const isHashRoute = hash.startsWith('#/') || hash.startsWith('#!/');
+            return u.origin + u.pathname + u.search + (isHashRoute ? hash : '');
+        } catch (e) {
+            const s = String(rawUrl || '');
+            const hashIdx = s.indexOf('#');
+            if (hashIdx === -1) return s;
+            const hash = s.slice(hashIdx);
+            const isHashRoute = hash.startsWith('#/') || hash.startsWith('#!/');
+            return isHashRoute ? s : s.slice(0, hashIdx);
+        }
+    }
+
     function setupSPAHandling() {
         if (spaHandlingInitialized) return;
         spaHandlingInitialized = true;
 
-        let lastUrl = window.location.href;
+        let lastRouteKey = getRouteKey(window.location.href);
 
         const handleUrlChange = () => {
-            if (window.location.href !== lastUrl) {
-                lastUrl = window.location.href;
+            const nextRouteKey = getRouteKey(window.location.href);
+            if (nextRouteKey !== lastRouteKey) {
+                lastRouteKey = nextRouteKey;
 
                 if (STATE.isPopupOpen) {
                     STATE.isPopupOpen = false;
@@ -2160,6 +2179,7 @@
         }
 
         window.addEventListener('popstate', handleUrlChange);
+        window.addEventListener('hashchange', handleUrlChange);
         window.addEventListener('yt-navigate-finish', handleUrlChange);
         window.addEventListener('spfdone', handleUrlChange);
 
