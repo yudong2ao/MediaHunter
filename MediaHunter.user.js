@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         MediaHunter 媒体猎手 (V8.3.9 分辨率同步与广告过滤优化)
+// @name         MediaHunter 媒体猎手 (V8.3.10 抖音分轨解析与主世界安全 Hook 优化)
 // @namespace    http://tampermonkey.net/
-// @version      8.3.9
-// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V8.3.9] 优化分辨率反向同步阈值与媒体广告过滤阈值。
+// @version      8.3.10
+// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V8.3.10] 接入安全主世界旁路 Hook（unsafeWindow/exportFunction），适配抖音无后缀分轨流与多 CDN 去重，增加时长匹配默认折叠 UI、超短音效过滤与 SPA 切页兜底。
 // @author       yudong2ao & Gemini
 // @match        *://*/*
 // @grant        GM_setClipboard
