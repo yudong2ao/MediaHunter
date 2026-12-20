@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         MediaHunter 媒体猎手 (V8.3.10 抖音分轨解析与主世界安全 Hook 优化)
+// @name         MediaHunter 媒体猎手 (V8.3.11 并发性能与死循环修复)
 // @namespace    http://tampermonkey.net/
-// @version      8.3.10
-// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V8.3.10] 接入安全主世界旁路 Hook（unsafeWindow/exportFunction），适配抖音无后缀分轨流与多 CDN 去重，增加时长匹配默认折叠 UI、超短音效过滤与 SPA 切页兜底。
+// @version      8.3.11
+// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V8.3.11] 修复 BitReader.readUEG 死循环并跳过加密/fMP4 首片 SPS 扫描，限制元数据探测与清单解析并发（正片优先），消除重复重试与全文扫描阻塞开销。
 // @author       yudong2ao & Gemini
 // @match        *://*/*
 // @grant        GM_setClipboard
@@ -27,11 +27,86 @@
     const ENABLE_PAGE_HOOK = true;
     const PAGE_WIN = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
     const MAX_CONCURRENT_SNIFFS = 6;
+    const MAX_CONCURRENT_PROBES = 3;
+    const MAX_CONCURRENT_MANIFESTS = 3;
+    const PROBE_TIMEOUT_MS = 8000;
     const MAX_TEXT_INSPECT_BYTES = 2 * 1024 * 1024;
     const MAX_BINARY_SNIFF_BYTES = 512 * 1024;
+    const REGEX_MEDIA_EXT_FAST = /\.(?:m3u8|mpd|mp4|flv|m4a|m4s)/i;
+    const REGEX_LIKELY_PREVIEW = /\/thumb[-_]|preview|\.t\.(?:av1\.)?mp4(?:\?|$)/i;
     let activeSniffCount = 0;
+    let activeProbeCount = 0;
+    let activeManifestCount = 0;
+    const probeQueue = [];
+    const manifestQueue = [];
+    const INFLIGHT_URLS = new Set();
+    const PARSED_MANIFEST_KEYS = new Set();
+    const FAILED_PROBE_KEYS = new Set();
+    const RETRY_SCHEDULED_KEYS = new Set();
+    let SCANNED_SCRIPTS = new WeakSet();
+    let lastBodyScanChildCount = -1;
     let ACTIVE_VIDEO_INFO = { duration: 0, width: 0, height: 0, updatedAt: 0 };
     let spaHandlingInitialized = false;
+
+    function createTaskQueueRunner(queue, getActive, setActive, maxConcurrency) {
+        const pump = () => {
+            while (getActive() < maxConcurrency && queue.length > 0) {
+                const task = queue.shift();
+                if (task.sessionId !== PAGE_SESSION_ID) {
+                    task.resolve(null);
+                    continue;
+                }
+                setActive(getActive() + 1);
+                Promise.resolve()
+                    .then(() => task.fn())
+                    .then(res => task.resolve(res), () => task.resolve(null))
+                    .finally(() => {
+                        setActive(Math.max(0, getActive() - 1));
+                        pump();
+                    });
+            }
+        };
+        return (sessionId, fn, highPriority = false) => new Promise((resolve) => {
+            if (sessionId !== PAGE_SESSION_ID) {
+                resolve(null);
+                return;
+            }
+            const task = { sessionId, fn, highPriority, resolve };
+            if (highPriority) {
+                // 主流视频插到预览队列前面，保持高优先级任务之间 FIFO 顺序
+                const idx = queue.findIndex(item => !item.highPriority);
+                if (idx === -1) queue.push(task);
+                else queue.splice(idx, 0, task);
+            } else {
+                queue.push(task);
+            }
+            pump();
+        });
+    }
+
+    const enqueueProbe = createTaskQueueRunner(
+        probeQueue,
+        () => activeProbeCount,
+        (v) => { activeProbeCount = v; },
+        MAX_CONCURRENT_PROBES
+    );
+    const enqueueManifest = createTaskQueueRunner(
+        manifestQueue,
+        () => activeManifestCount,
+        (v) => { activeManifestCount = v; },
+        MAX_CONCURRENT_MANIFESTS
+    );
+
+    function clearPendingQueues() {
+        while (probeQueue.length > 0) {
+            const task = probeQueue.shift();
+            task.resolve(null);
+        }
+        while (manifestQueue.length > 0) {
+            const task = manifestQueue.shift();
+            task.resolve(null);
+        }
+    }
 
     // 兼容 Firefox XrayWrapper：向宿主页面传递回调函数时按需使用 exportFunction
     function exportToPage(fn) {
@@ -152,14 +227,14 @@
             this.length = this.data.length;
         }
         readBit() {
-            if (this.pos >= this.length) return 0;
+            if (this.pos >= this.length) throw new Error('BitReader EOF');
 
             if (this.bitPos === 0 && this.pos >= 2 &&
                 this.data[this.pos] === 0x03 &&
                 this.data[this.pos - 1] === 0x00 &&
                 this.data[this.pos - 2] === 0x00) {
                 this.pos++;
-                if (this.pos >= this.length) return 0;
+                if (this.pos >= this.length) throw new Error('BitReader EOF');
             }
 
             const bit = (this.data[this.pos] >> (7 - this.bitPos)) & 1;
@@ -170,26 +245,42 @@
             }
             return bit;
         }
-        readBits(n) { let val = 0; for (let i = 0; i < n; i++) val = (val << 1) | this.readBit(); return val; }
+        readBits(n) {
+            if (n < 0 || n > 32) throw new Error('BitReader invalid bit length');
+            let val = 0;
+            for (let i = 0; i < n; i++) val = (val << 1) | this.readBit();
+            return val;
+        }
         readUEG() {
             let zeroBits = -1;
-            for (let b = 0; !b; zeroBits++) b = this.readBit();
+            // 严格限制前导 0 位数并依赖 EOF 抛错退出，彻底杜绝假起始码或截断数据引发死循环
+            for (let b = 0; !b; ) {
+                zeroBits++;
+                if (zeroBits > 31) throw new Error('BitReader UEG overflow');
+                b = this.readBit();
+            }
             return (1 << zeroBits) - 1 + this.readBits(zeroBits);
         }
     }
 
     function extractResolutionFromTS(arrayBuffer) {
         const data = new Uint8Array(arrayBuffer);
+        let candidatesTried = 0;
+        const MAX_SPS_CANDIDATES = 32;
         for (let i = 0; i < data.length - 4; i++) {
             if (data[i] === 0x00 && data[i + 1] === 0x00 && data[i + 2] === 0x01 && (data[i + 3] & 0x1F) === 7) {
                 const spsStart = i + 3;
+                const searchLimit = Math.min(spsStart + 256, data.length - 3);
                 let spsEnd = -1;
-                for (let j = spsStart + 1; j < data.length - 3; j++) {
+                for (let j = spsStart + 1; j < searchLimit; j++) {
                     if (data[j] === 0x00 && data[j + 1] === 0x00 && (data[j + 2] === 0x01 || (data[j + 2] === 0x00 && data[j + 3] === 0x01))) {
                         spsEnd = j; break;
                     }
                 }
                 if (spsEnd === -1) spsEnd = Math.min(spsStart + 100, data.length);
+                // 合法 H.264 SPS 至少包含 NAL 头 + profile/constraints/level 等字节，过短必为假起始码
+                if (spsEnd - spsStart < 5) continue;
+                if (++candidatesTried > MAX_SPS_CANDIDATES) break;
 
                 try {
                     const br = new BitReader(data.slice(spsStart, spsEnd));
@@ -456,19 +547,39 @@
         return 'video';
     }
 
-    function probeMediaMetadata(url, type) {
+    function probeMediaMetadata(url, type, sessionId = PAGE_SESSION_ID) {
+        if (sessionId !== PAGE_SESSION_ID) return Promise.resolve(null);
         return new Promise((resolve) => {
             const media = document.createElement(type === 'video' ? 'video' : 'audio');
-            media.preload = 'metadata'; media.muted = true;
-            const cleanup = (result) => { media.removeAttribute('src'); media.load(); media.remove(); resolve(result); };
+            media.preload = 'metadata';
+            media.muted = true;
+            let settled = false;
+            let timeout = null;
 
-            const timeout = setTimeout(() => cleanup(null), 12000);
+            const cleanup = (result) => {
+                if (settled) return;
+                settled = true;
+                if (timeout) clearTimeout(timeout);
+                media.onloadedmetadata = null;
+                media.onerror = null;
+                try {
+                    media.removeAttribute('src');
+                    media.load();
+                    media.remove();
+                } catch (e) { }
+                resolve(result);
+            };
+
+            timeout = setTimeout(() => cleanup(null), PROBE_TIMEOUT_MS);
 
             media.onloadedmetadata = () => {
-                clearTimeout(timeout);
                 cleanup({ duration: isNaN(media.duration) ? 0 : media.duration, width: media.videoWidth || 0, height: media.videoHeight || 0 });
             };
-            media.onerror = () => { clearTimeout(timeout); cleanup(null); };
+            media.onerror = () => {
+                // 明确加载失败（如 403/404/不支持的编码）时标记，避免后续重复无效重试
+                FAILED_PROBE_KEYS.add(getMediaDedupKey(url));
+                cleanup(null);
+            };
             media.src = url;
         });
     }
@@ -511,12 +622,17 @@
 
             if (!hasSegments && !isMaster) return inheritedMeta;
 
-            const tsBuffer = await fetchFirstTs(url, text);
-            if (tsBuffer) {
-                const res = extractResolutionFromTS(tsBuffer);
-                if (res && res.width && res.height) {
-                    inheritedMeta.width = res.width;
-                    inheritedMeta.height = res.height;
+            // 加密清单（非 NONE）或 fMP4 清单（#EXT-X-MAP）无法通过 H.264 TS SPS 解析，直接跳过首片下载与扫描
+            const isEncrypted = /#EXT-X-KEY:[^\r\n]*METHOD=(?!NONE\b)[A-Z0-9-]+/i.test(text);
+            const isFmp4Map = /#EXT-X-MAP:/i.test(text);
+            if (!isEncrypted && !isFmp4Map) {
+                const tsBuffer = await fetchFirstTs(url, text);
+                if (tsBuffer) {
+                    const res = extractResolutionFromTS(tsBuffer);
+                    if (res && res.width && res.height) {
+                        inheritedMeta.width = res.width;
+                        inheritedMeta.height = res.height;
+                    }
                 }
             }
 
@@ -642,7 +758,8 @@
         if (!media.title) media.title = document.title || "未知媒体资源";
 
         const dedupKey = getMediaDedupKey(media.url);
-        const existingIndex = STATE.mediaList.findIndex(m => getMediaDedupKey(m.url) === dedupKey);
+        media._dedupKey = dedupKey;
+        const existingIndex = STATE.mediaList.findIndex(m => (m._dedupKey || getMediaDedupKey(m.url)) === dedupKey);
 
         const checkShouldDrop = (m) => {
             if (m.isPageUrl) return false;
@@ -709,6 +826,8 @@
     function extractUrlsFromTextAsync(text, sourceSessionId = PAGE_SESSION_ID, needsUnescape = true) {
         if (!text || typeof text !== 'string' || text.length > 5000000) return;
         if (sourceSessionId !== PAGE_SESSION_ID) return;
+        // 零拷贝快速预检：不含目标媒体后缀直接返回，跳过调度与全文反转义
+        if (!REGEX_MEDIA_EXT_FAST.test(text)) return;
 
         const schedule = window.requestIdleCallback || window.setTimeout;
         schedule(() => {
@@ -723,7 +842,7 @@
 
                 if (!GLOBAL_EXTRACTED_TEXT_URLS.has(cleanUrl)) {
                     GLOBAL_EXTRACTED_TEXT_URLS.add(cleanUrl);
-                    if (!STATE.sniffedUrls.has(cleanUrl)) {
+                    if (!STATE.sniffedUrls.has(cleanUrl) && !INFLIGHT_URLS.has(cleanUrl)) {
                         checkNetworkResource(cleanUrl, null, sourceSessionId);
                     }
                 }
@@ -1238,20 +1357,32 @@
     setupNetworkSniffing();
 
     function scheduleDurationRetry(mediaItem, sessionId) {
-        [2000, 5000, 9000].forEach(delay => {
+        const dedupKey = getMediaDedupKey(mediaItem.url);
+        if (RETRY_SCHEDULED_KEYS.has(dedupKey)) return;
+        if (FAILED_PROBE_KEYS.has(dedupKey)) return;
+        if ((mediaItem.ext === 'm3u8' || mediaItem.ext === 'mpd') && PARSED_MANIFEST_KEYS.has(dedupKey)) return;
+        RETRY_SCHEDULED_KEYS.add(dedupKey);
+
+        // 改为串行温和重试（最多 2 次），避免失败/超时 URL 并发引发重试风暴
+        const retryDelays = [2500, 6000];
+        const runRetry = (step) => {
+            if (step >= retryDelays.length) return;
             setTimeout(async () => {
                 if (PAGE_SESSION_ID !== sessionId) return;
+                if (FAILED_PROBE_KEYS.has(dedupKey)) return;
 
-                const existing = STATE.mediaList.find(m => getMediaDedupKey(m.url) === getMediaDedupKey(mediaItem.url));
+                const existing = STATE.mediaList.find(m => (m._dedupKey || getMediaDedupKey(m.url)) === dedupKey);
                 if (existing && existing.duration > 0) return;
+                if ((mediaItem.ext === 'm3u8' || mediaItem.ext === 'mpd') && PARSED_MANIFEST_KEYS.has(dedupKey)) return;
 
                 let newDuration = 0;
                 let newRes = existing ? existing.resolution : mediaItem.resolution;
                 let resGuessed = existing ? existing.resGuessed : mediaItem.resGuessed;
 
                 if (mediaItem.ext === 'm3u8') {
-                    const metadata = await parseM3u8(mediaItem.url);
+                    const metadata = await enqueueManifest(sessionId, () => parseM3u8(mediaItem.url), true);
                     if (metadata) {
+                        if (metadata.duration > 0 || metadata.resolution) PARSED_MANIFEST_KEYS.add(dedupKey);
                         if (metadata.duration > 0) newDuration = metadata.duration;
                         if (metadata.resolution && (!newRes || resGuessed)) {
                             newRes = metadata.resolution;
@@ -1259,8 +1390,9 @@
                         }
                     }
                 } else if (mediaItem.ext === 'mpd') {
-                    const metadata = await parseMpd(mediaItem.url);
+                    const metadata = await enqueueManifest(sessionId, () => parseMpd(mediaItem.url), true);
                     if (metadata) {
+                        if (metadata.duration > 0 || metadata.resolution) PARSED_MANIFEST_KEYS.add(dedupKey);
                         if (metadata.duration > 0) newDuration = metadata.duration;
                         if (metadata.resolution && (!newRes || resGuessed)) {
                             newRes = metadata.resolution;
@@ -1268,7 +1400,8 @@
                         }
                     }
                 } else {
-                    const meta = await probeMediaMetadata(mediaItem.url, mediaItem.type);
+                    const highPriority = !REGEX_LIKELY_PREVIEW.test(mediaItem.url);
+                    const meta = await enqueueProbe(sessionId, () => probeMediaMetadata(mediaItem.url, mediaItem.type, sessionId), highPriority);
                     if (meta) {
                         if (meta.duration > 0) newDuration = meta.duration;
                         if (meta.width && meta.height && (!newRes || resGuessed)) {
@@ -1278,14 +1411,19 @@
                     }
                 }
 
-                if (PAGE_SESSION_ID === sessionId && newDuration > 0) {
+                if (PAGE_SESSION_ID !== sessionId) return;
+                if (newDuration > 0) {
                     const updatedMedia = existing
                         ? { ...existing, duration: newDuration, resolution: newRes, resGuessed: resGuessed }
                         : { ...mediaItem, duration: newDuration, resolution: newRes, resGuessed: resGuessed };
                     handleMediaFound(updatedMedia);
+                } else if (!FAILED_PROBE_KEYS.has(dedupKey)) {
+                    runRetry(step + 1);
                 }
-            }, delay);
-        });
+            }, retryDelays[step]);
+        };
+
+        runRetry(0);
     }
 
     async function checkNetworkResource(url, contentType, sourceSessionId = PAGE_SESSION_ID) {
@@ -1296,6 +1434,8 @@
         if (REGEX_IGNORE_URLS.test(lowerUrl) && !FORCE_M3U8_URLS.has(url) && !FORCE_MPD_URLS.has(url)) return;
 
         const isKnown = STATE.sniffedUrls.has(url);
+        if (INFLIGHT_URLS.has(url)) return;
+
         const format = detectFormat(url, contentType);
         if (!format) return;
 
@@ -1306,54 +1446,70 @@
             origin: window.location.origin
         };
 
+        const dedupKey = getMediaDedupKey(url);
+        mediaItem._dedupKey = dedupKey;
+
         if (isKnown && mediaItem.ext !== 'm3u8' && mediaItem.ext !== 'mpd') return;
+        if ((mediaItem.ext === 'm3u8' || mediaItem.ext === 'mpd') && PARSED_MANIFEST_KEYS.has(dedupKey)) return;
 
         const reqSessionId = sourceSessionId;
+        INFLIGHT_URLS.add(url);
 
-        if (mediaItem.ext === 'm3u8') {
-            const metadata = await parseM3u8(url);
-            if (PAGE_SESSION_ID !== reqSessionId) return;
-            if (metadata) {
-                mediaItem.duration = metadata.duration;
-                mediaItem.width = metadata.width;
-                mediaItem.height = metadata.height;
-                mediaItem.resolution = metadata.resolution;
-                mediaItem.resGuessed = false;
+        try {
+            if (mediaItem.ext === 'm3u8') {
+                const metadata = await enqueueManifest(reqSessionId, () => parseM3u8(url), true);
+                if (PAGE_SESSION_ID !== reqSessionId) return;
+                if (metadata) {
+                    mediaItem.duration = metadata.duration;
+                    mediaItem.width = metadata.width;
+                    mediaItem.height = metadata.height;
+                    mediaItem.resolution = metadata.resolution;
+                    mediaItem.resGuessed = false;
+                    if (metadata.duration > 0 || metadata.resolution) {
+                        PARSED_MANIFEST_KEYS.add(dedupKey);
+                    }
+                }
+            } else if (mediaItem.ext === 'mpd') {
+                const metadata = await enqueueManifest(reqSessionId, () => parseMpd(url), true);
+                if (PAGE_SESSION_ID !== reqSessionId) return;
+                if (metadata) {
+                    mediaItem.duration = metadata.duration;
+                    mediaItem.width = metadata.width;
+                    mediaItem.height = metadata.height;
+                    mediaItem.resolution = metadata.resolution;
+                    mediaItem.resGuessed = false;
+                    if (metadata.duration > 0 || metadata.resolution) {
+                        PARSED_MANIFEST_KEYS.add(dedupKey);
+                    }
+                }
+            } else if (!isKnown) {
+                const highPriority = !REGEX_LIKELY_PREVIEW.test(url);
+                const meta = await enqueueProbe(reqSessionId, () => probeMediaMetadata(url, mediaItem.type, reqSessionId), highPriority);
+
+                if (PAGE_SESSION_ID !== reqSessionId) return;
+                if (meta) {
+                    mediaItem.duration = meta.duration;
+                    mediaItem.width = meta.width;
+                    mediaItem.height = meta.height;
+                    mediaItem.resolution = getResolution(meta.width, meta.height);
+                    mediaItem.resGuessed = false;
+                }
             }
-        } else if (mediaItem.ext === 'mpd') {
-            const metadata = await parseMpd(url);
-            if (PAGE_SESSION_ID !== reqSessionId) return;
-            if (metadata) {
-                mediaItem.duration = metadata.duration;
-                mediaItem.width = metadata.width;
-                mediaItem.height = metadata.height;
-                mediaItem.resolution = metadata.resolution;
-                mediaItem.resGuessed = false;
+
+            if (!mediaItem.resolution) {
+                mediaItem.resolution = guessResolutionFromUrl(url);
+                if (mediaItem.resolution) mediaItem.resGuessed = true;
             }
-        } else if (!isKnown) {
-            let meta = await probeMediaMetadata(url, mediaItem.type);
 
-            if (PAGE_SESSION_ID !== reqSessionId) return;
-            if (meta) {
-                mediaItem.duration = meta.duration;
-                mediaItem.width = meta.width;
-                mediaItem.height = meta.height;
-                mediaItem.resolution = getResolution(meta.width, meta.height);
-                mediaItem.resGuessed = false;
+            if (PAGE_SESSION_ID === reqSessionId) {
+                handleMediaFound(mediaItem);
+
+                if (!mediaItem.duration && !mediaItem.isPageUrl && !FAILED_PROBE_KEYS.has(dedupKey)) {
+                    scheduleDurationRetry(mediaItem, reqSessionId);
+                }
             }
-        }
-
-        if (!mediaItem.resolution) {
-            mediaItem.resolution = guessResolutionFromUrl(url);
-            if (mediaItem.resolution) mediaItem.resGuessed = true;
-        }
-
-        if (PAGE_SESSION_ID === reqSessionId) {
-            handleMediaFound(mediaItem);
-
-            if (!mediaItem.duration && !mediaItem.isPageUrl) {
-                scheduleDurationRetry(mediaItem, reqSessionId);
-            }
+        } finally {
+            INFLIGHT_URLS.delete(url);
         }
     }
 
@@ -1711,23 +1867,35 @@
     }
 
     const runTextExtractors = (sessionId) => {
+        const schedule = window.requestIdleCallback || window.setTimeout;
         [1500, 3500, 6000].forEach(delay => {
             setTimeout(() => {
                 if (PAGE_SESSION_ID !== sessionId) return;
 
                 const scripts = document.getElementsByTagName('script');
                 for (let i = 0; i < scripts.length; i++) {
-                    if (scripts[i].textContent && scripts[i].textContent.length < 500000) {
-                        extractUrlsFromTextAsync(scripts[i].textContent, sessionId, true);
+                    const s = scripts[i];
+                    if (SCANNED_SCRIPTS.has(s)) continue;
+                    const text = s.textContent;
+                    if (text) {
+                        SCANNED_SCRIPTS.add(s);
+                        if (text.length < 500000) {
+                            extractUrlsFromTextAsync(text, sessionId, true);
+                        }
                     }
                 }
 
-                if (document.body && document.body.innerHTML) {
+                // 将 body.innerHTML 序列化移入空闲期，且 DOM 子元素数未变时不重复序列化
+                schedule(() => {
+                    if (PAGE_SESSION_ID !== sessionId || !document.body) return;
+                    const childCount = document.body.childElementCount;
+                    if (childCount === lastBodyScanChildCount) return;
+                    lastBodyScanChildCount = childCount;
                     const bodyHtml = document.body.innerHTML;
-                    if (bodyHtml.length < 3 * 1024 * 1024) {
+                    if (bodyHtml && bodyHtml.length < 3 * 1024 * 1024) {
                         extractUrlsFromTextAsync(bodyHtml, sessionId, false);
                     }
-                }
+                }, { timeout: 2000 });
             }, delay);
         });
     };
@@ -1764,6 +1932,13 @@
 
                 PAGE_SESSION_ID = Date.now();
                 PAGE_START_TIME = window.performance ? window.performance.now() : 0;
+                clearPendingQueues();
+                INFLIGHT_URLS.clear();
+                PARSED_MANIFEST_KEYS.clear();
+                FAILED_PROBE_KEYS.clear();
+                RETRY_SCHEDULED_KEYS.clear();
+                SCANNED_SCRIPTS = new WeakSet();
+                lastBodyScanChildCount = -1;
                 STATE.mediaList = [];
                 STATE.showOtherMedia = false;
                 STATE.sniffedUrls.clear();
