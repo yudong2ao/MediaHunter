@@ -1,6 +1,6 @@
 # 🎯 MediaHunter (媒体猎手)
 
-![Version](https://img.shields.io/badge/Version-Front_v8.3.7_|_Back_v1.9.17-blue.svg)
+![Version](https://img.shields.io/badge/Version-Front_v8.3.9_|_Back_v1.9.17-blue.svg)
 ![Platform](https://img.shields.io/badge/Platform-Windows_10%2F11-lightgrey.svg)
 ![Architecture](https://img.shields.io/badge/Architecture-Local_API-success.svg)
 
@@ -50,7 +50,7 @@
    > 微软从 **Windows 11 版本 24H2 (OS Build 26100 及以上)** 开始默认将 VBScript 设为按需可选功能且可能默认未预装。如果您双击 `.vbs` 脚本无反应或报错，请前往 Windows **“设置” -> “系统” -> “可选功能”** 中搜索并安装 **“VBScript”**。
 3. **启用脚本**：
    * 确保您的浏览器安装有 [Tampermonkey (油猴)](https://www.tampermonkey.net/) 插件。
-   * 在油猴中“添加新脚本”，复制粘贴项目中的 `MediaHunter-8.3.7.user.js` 全部代码并保存。
+   * 在油猴中“添加新脚本”，复制粘贴项目中的 `MediaHunter.user.js` 全部代码并保存。
    * 刷新任意视频网站，若网页右下角显示紫色 **「媒体猎手」** 按钮，说明部署已圆满成功！
 
 ---
