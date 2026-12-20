@@ -40,7 +40,7 @@
     const REGEX_MEDIA_AUDIO_PATH = /\/media-audio-[a-z0-9_-]+\/?$/i;
     const REGEX_MEDIA_VIDEO_PATH = /\/media-video-[a-z0-9_-]+\/?$/i;
     const REGEX_BILIBILI_AUDIO = /-1-302\d{2}\.m4s/i;
-    const REGEX_AUDIO_WORD = /audio/i;
+    const REGEX_AUDIO_PATH_TOKEN = /(?:^|[/_-])audio(?:[/_.-]|$)/i;
     let activeSniffCount = 0;
     let activeProbeCount = 0;
     let activeManifestCount = 0;
@@ -180,7 +180,7 @@
 
     const REGEX_IGNORE_URLS = /\.(ts|jpg|jpeg|png|gif|webp|bmp|css|js|woff|woff2|ttf|svg)(\?|$)|(\/segment\/)/i;
     const REGEX_STREAM_INF = /#EXT-X-STREAM-INF/;
-    const REGEX_BW = /BANDWIDTH=(\d+)/;
+    const REGEX_BW = /(?:^|[,:\s])BANDWIDTH=(\d+)/;
     const REGEX_RES = /RESOLUTION=(\d+)x(\d+)/;
 
     const YTDLP_SUPPORTED_SITES = [
@@ -404,11 +404,12 @@
             return `${lastMatch[1]}x${lastMatch[2]}`;
         }
 
-        const regexRes = /(?:-|_|\/|@)(144|240|250|360|480|540|720|1080|1440|2160|4320)p?(?:\/|_|-|\?|&|\.|$)/gi;
+        // 支持路径/分隔符形式，以及带 p 后缀的查询参数（如 ?quality=720p），避免误匹配 ?id=1080
+        const regexRes = /(?:(?:-|_|\/|@)(144|240|250|360|480|540|720|1080|1440|2160|4320)p?|=(144|240|250|360|480|540|720|1080|1440|2160|4320)p)(?:\/|_|-|\?|&|\.|$)/gi;
         const matches = [...url.matchAll(regexRes)];
         if (matches.length > 0) {
             const m = matches[matches.length - 1];
-            const res = parseInt(m[1]);
+            const res = parseInt(m[1] || m[2], 10);
             if (res === 4320) return "8K";
             if (res === 2160) return "4K";
             if (res === 1440) return "2K";
@@ -574,19 +575,21 @@
     }
 
     function getMediaType(format, url, parsedUrl = null) {
-        // 优先识别明确的分轨路径标识，防止抖音音频轨因响应头 video/mp4 被误判为视频
+        let pathname = '';
         if (url) {
             try {
-                const path = (parsedUrl || new URL(url, document.baseURI)).pathname;
-                if (REGEX_MEDIA_AUDIO_PATH.test(path)) return 'audio';
-                if (REGEX_MEDIA_VIDEO_PATH.test(path)) return 'video';
+                pathname = (parsedUrl || new URL(url, document.baseURI)).pathname;
+                // 优先识别明确的分轨路径标识，防止抖音音频轨因响应头 video/mp4 被误判为视频
+                if (REGEX_MEDIA_AUDIO_PATH.test(pathname)) return 'audio';
+                if (REGEX_MEDIA_VIDEO_PATH.test(pathname)) return 'video';
             } catch (e) { }
         }
         if (format.type && format.type.includes('audio')) return 'audio';
         if (format.type && format.type.includes('video')) return 'video';
-        if (url && (REGEX_BILIBILI_AUDIO.test(url) || REGEX_AUDIO_WORD.test(url))) return 'audio';
-        if (format.ext) return ['mp3', 'wav', 'ogg', 'aac', 'flac', 'm4a', 'mka'].includes(format.ext) ? 'audio' : 'video';
-        if (format.ext === 'mpd') return 'video';
+        if (url && REGEX_BILIBILI_AUDIO.test(url)) return 'audio';
+        if (format.ext && ['mp3', 'wav', 'ogg', 'aac', 'flac', 'm4a', 'mka'].includes(format.ext)) return 'audio';
+        // 仅在无明确容器或 m4s 分片时按 pathname 词边界识别 audio，避免查询参数（如 ?audio_track=en）或视频路径误判
+        if (pathname && (!format.ext || format.ext === 'm4s') && REGEX_AUDIO_PATH_TOKEN.test(pathname)) return 'audio';
         return 'video';
     }
 
@@ -643,7 +646,7 @@
         visited.add(url);
         try {
             const text = await requestText(url);
-            let duration = 0, bestVariant = null, maxBandwidth = 0;
+            let duration = 0, bestVariant = null, maxBandwidth = 0, bestArea = 0;
             const lines = text.split('\n').map(l => l.trim());
             let isMaster = false;
 
@@ -652,18 +655,22 @@
                     isMaster = true;
                     const bwMatch = lines[i].match(REGEX_BW);
                     const resMatch = lines[i].match(REGEX_RES);
-                    const bandwidth = bwMatch ? parseInt(bwMatch[1]) : 0;
+                    const bandwidth = bwMatch ? parseInt(bwMatch[1], 10) : 0;
+                    const width = resMatch ? parseInt(resMatch[1], 10) : (inheritedMeta.width || 0);
+                    const height = resMatch ? parseInt(resMatch[2], 10) : (inheritedMeta.height || 0);
+                    const area = width * height;
                     let urlLine = "";
                     for (let j = i + 1; j < lines.length; j++) {
                         if (lines[j] && !lines[j].startsWith("#")) { urlLine = lines[j]; break; }
                     }
-                    // 兼容未声明 BANDWIDTH（值为 0）的 Master Variant，避免 bestVariant 始终为空
-                    if (urlLine && (!bestVariant || bandwidth > maxBandwidth)) {
+                    // 兼容未声明 BANDWIDTH（值为 0）的 Master Variant，并在同码率下优先选择更高分辨率
+                    if (urlLine && (!bestVariant || bandwidth > maxBandwidth || (bandwidth === maxBandwidth && area > bestArea))) {
                         maxBandwidth = bandwidth;
+                        bestArea = area;
                         bestVariant = {
                             url: new URL(urlLine, url).href,
-                            width: resMatch ? parseInt(resMatch[1]) : inheritedMeta.width,
-                            height: resMatch ? parseInt(resMatch[2]) : inheritedMeta.height
+                            width: width,
+                            height: height
                         }
                     }
                 }
@@ -850,22 +857,58 @@
                 return;
             }
 
-            let needsUpdate = false;
+            // 按字段安全合并，避免增量对象中的空时长/空分辨率覆盖已有有效元数据或误删正常条目
+            const mergedDuration = media.duration > 0 ? media.duration : (existing.duration || 0);
+            const hasNewRealRes = Boolean(media.resolution && existing.resGuessed && !media.resGuessed);
+            const hasNewMissingRes = Boolean(!existing.resolution && media.resolution);
+            const takeNewRes = hasNewRealRes || hasNewMissingRes;
+            const mergedResolution = takeNewRes ? media.resolution : (existing.resolution || '');
+            const mergedResGuessed = takeNewRes ? Boolean(media.resGuessed) : Boolean(existing.resGuessed);
+            const mergedWidth = takeNewRes
+                ? (media.width || 0)
+                : ((existing.width > 0) ? existing.width : ((!existing.resGuessed && !media.resGuessed && media.width > 0) ? media.width : 0));
+            const mergedHeight = takeNewRes
+                ? (media.height || 0)
+                : ((existing.height > 0) ? existing.height : ((!existing.resGuessed && !media.resGuessed && media.height > 0) ? media.height : 0));
+            const canUpgradeExt = Boolean((!existing.ext || existing.ext === 'mp4' || existing.ext === 'unknown') && media.ext && media.ext !== 'mp4' && media.ext !== 'unknown');
+            const mergedExt = canUpgradeExt ? media.ext : existing.ext;
+            const mergedTitle = (existing.title && existing.title !== "未知媒体资源") ? existing.title : (media.title || existing.title);
 
-            if (!existing.duration && media.duration) needsUpdate = true;
-            if (!existing.resolution && media.resolution) needsUpdate = true;
-            if (existing.resGuessed && !media.resGuessed && media.resolution) needsUpdate = true;
-            if (existing.ext === 'mp4' && media.ext && media.ext !== 'mp4') needsUpdate = true;
+            const needsUpdate = (
+                (!existing.duration && media.duration > 0) ||
+                takeNewRes ||
+                (mergedWidth !== (existing.width || 0) || mergedHeight !== (existing.height || 0)) ||
+                canUpgradeExt
+            );
 
             if (needsUpdate) {
-                if (checkShouldDrop(media)) {
+                const merged = {
+                    ...existing,
+                    duration: mergedDuration,
+                    resolution: mergedResolution,
+                    resGuessed: mergedResGuessed,
+                    width: mergedWidth,
+                    height: mergedHeight,
+                    ext: mergedExt,
+                    title: mergedTitle,
+                    id: existing.id,
+                    _dedupKey: existing._dedupKey || dedupKey,
+                    _copyUntil: existing._copyUntil,
+                    _copyText: existing._copyText,
+                    _copyTimer: existing._copyTimer,
+                    _dlUntil: existing._dlUntil,
+                    _dlTimer: existing._dlTimer,
+                    _dlErrUntil: existing._dlErrUntil,
+                    _dlErrText: existing._dlErrText,
+                    _dlPending: existing._dlPending
+                };
+                if (checkShouldDrop(merged)) {
                     STATE.mediaList.splice(existingIndex, 1);
                     updateButtonVisibility();
                     scheduleRender();
                     return;
                 }
-                STATE.mediaList[existingIndex] = { ...existing, ...media, id: existing.id, _copyUntil: existing._copyUntil, _dlUntil: existing._dlUntil, _copyText: existing._copyText, _dlErrUntil: existing._dlErrUntil, _dlErrText: existing._dlErrText };
-                if (!media.resGuessed) STATE.mediaList[existingIndex].resGuessed = false;
+                STATE.mediaList[existingIndex] = merged;
                 updateButtonVisibility();
                 scheduleRender();
             }
@@ -1643,6 +1686,17 @@
         if (isKnown && mediaItem.ext !== 'm3u8' && mediaItem.ext !== 'mpd') return;
         if ((mediaItem.ext === 'm3u8' || mediaItem.ext === 'mpd') && PARSED_MANIFEST_KEYS.has(dedupKey)) return;
 
+        // 多 CDN 同轨去重：若列表中同 dedupKey 条目已拿到有效时长与分辨率，跳过冗余探测
+        if (!isKnown && mediaItem.ext !== 'm3u8' && mediaItem.ext !== 'mpd') {
+            const existingComplete = STATE.mediaList.find(m =>
+                !m.isPageUrl &&
+                (m._dedupKey || getMediaDedupKey(m.url)) === dedupKey &&
+                m.duration > 0 &&
+                (m.type === 'audio' || (m.resolution && !m.resGuessed))
+            );
+            if (existingComplete) return;
+        }
+
         const reqSessionId = sourceSessionId;
         INFLIGHT_KEYS.add(dedupKey);
 
@@ -1772,6 +1826,30 @@
 
     let buttonVisibilityTimer = null;
 
+    function getMediaPixelSize(m) {
+        let w = (m && m.width) || 0;
+        let h = (m && m.height) || 0;
+        const resStr = (m && typeof m.resolution === 'string') ? m.resolution : '';
+        if (h === 0 && resStr) {
+            const matchP = resStr.match(/(\d{3,4})P/i);
+            if (matchP) {
+                h = parseInt(matchP[1], 10);
+            } else {
+                const matchX = resStr.match(/(\d+)x(\d+)/i);
+                if (matchX) {
+                    w = parseInt(matchX[1], 10);
+                    h = parseInt(matchX[2], 10);
+                }
+            }
+        }
+        const resUpper = resStr.toUpperCase();
+        if (resUpper === '8K') h = Math.max(h, 4320);
+        if (resUpper === '4K') h = Math.max(h, 2160);
+        if (resUpper === '2K') h = Math.max(h, 1440);
+        const area = (w > 0 && h > 0) ? (w * h) : (h > 0 ? h * Math.round(h * 16 / 9) : 0);
+        return { w, h, area };
+    }
+
     function getRenderableMedia() {
         let displayList = STATE.mediaList;
         const sniffedList = displayList.filter(m => !m.isPageUrl);
@@ -1785,29 +1863,11 @@
                 const isMainStream = ['m3u8', 'mpd', 'flv'].includes(m.ext);
                 if (!m.resolution && !isMainStream) return false;
 
-                let w = m.width || 0;
-                let h = m.height || 0;
+                const { w, h } = getMediaPixelSize(m);
 
-                const resStr = typeof m.resolution === 'string' ? m.resolution : '';
-                if (h === 0 && resStr) {
-                    const matchP = resStr.match(/(\d{3,4})P/i);
-                    if (matchP) h = parseInt(matchP[1]);
-                    else {
-                        const matchX = resStr.match(/(\d+)x(\d+)/i);
-                        if (matchX) {
-                            w = parseInt(matchX[1]);
-                            h = parseInt(matchX[2]);
-                        }
-                    }
-                }
-
-                const resUpper = resStr.toUpperCase();
-                if (resUpper === '8K') h = 4320;
-                if (resUpper === '4K') h = 2160;
-                if (resUpper === '2K') h = 1440;
-
-                if (w > 0 && w < 360) return false;
+                // 按高度过滤缩略图（兼容 202x360 等竖屏 360P 正常视频，仍过滤 320x180/480x270 等预览）
                 if (h > 0 && h < 360) return false;
+                if (h === 0 && w > 0 && w < 360) return false;
 
                 return true;
             });
@@ -1898,6 +1958,21 @@
             }
         });
 
+        // 组内按「视频优先 → 分辨率/像素面积降序 → 真实分辨率优先于猜值」稳定排序
+        const compareQuality = (a, b) => {
+            const typeRank = (m) => (m.type === 'audio' ? 1 : 0);
+            const tDiff = typeRank(a) - typeRank(b);
+            if (tDiff !== 0) return tDiff;
+            const pa = getMediaPixelSize(a);
+            const pb = getMediaPixelSize(b);
+            if (pb.area !== pa.area) return pb.area - pa.area;
+            if (pb.h !== pa.h) return pb.h - pa.h;
+            return (a.resGuessed ? 1 : 0) - (b.resGuessed ? 1 : 0);
+        };
+
+        m3u8List.sort(compareQuality);
+        normalList.sort(compareQuality);
+
         return [...pageList, ...m3u8List, ...normalList];
     }
 
@@ -1946,7 +2021,8 @@
             .replace(/%/g, '％')
             .replace(/\s+/g, ' ')
             .trim() || "未命名媒体";
-        const refererUrl = String(media.referer || window.location.href);
+        // 按 HTTP 规范剥离 Referer 中的 #hash 片段（如 #show-related）
+        const refererUrl = String(media.referer || window.location.href).split('#')[0];
         const refererOrigin = String(media.origin || window.location.origin).replace(/[\x00-\x1f"]/g, '');
 
         const asciiTargetUrl = targetUrl.replace(/"/g, '%22').replace(/[^\x00-\x7F]/g, c => encodeURIComponent(c));
