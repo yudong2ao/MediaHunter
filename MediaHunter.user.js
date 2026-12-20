@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         MediaHunter 媒体猎手 (V8.3.12 动态请求头防盗链优化)
+// @name         MediaHunter 媒体猎手 (V8.3.13 分辨率准确性与锚点防误清空优化)
 // @namespace    http://tampermonkey.net/
-// @version      8.3.12
-// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V8.3.12] 移除全局写死 Sec-Fetch-* 请求头，统一由 buildYtDlpArgs 按真实同源/同站/跨站关系与资源类型动态注入。
+// @version      8.3.13
+// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V8.3.13] 修复多 source 分辨率错标与 syncDomRes 护栏、新增持久切换监听与协议相对 URL 提取，并忽略页内锚点 hash 变化避免误清空已嗅探资源。
 // @author       yudong2ao & Gemini
 // @match        *://*/*
 // @grant        GM_setClipboard
