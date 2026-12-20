@@ -35,12 +35,14 @@
     const SNIFF_TIMEOUT_MS = 3000;
     const MAX_FORCE_URLS = 200;
     const UTF8_DECODER = new TextDecoder("utf-8");
-    const REGEX_MEDIA_EXT_FAST = /\.(?:m3u8|mpd|mp4|flv|m4a|m4s)/i;
+    const EXTRACT_EXT_PATTERN = 'm3u8|mpd|mp4|flv|m4a|m4s|mp3|flac|wav|ogg|aac|webm';
+    const REGEX_MEDIA_EXT_FAST = new RegExp(`\\.(?:${EXTRACT_EXT_PATTERN})`, 'i');
     const REGEX_LIKELY_PREVIEW = /\/thumb[-_]|preview|\.t\.(?:av1\.)?mp4(?:\?|$)/i;
     const REGEX_MEDIA_AUDIO_PATH = /\/media-audio-[a-z0-9_-]+\/?$/i;
     const REGEX_MEDIA_VIDEO_PATH = /\/media-video-[a-z0-9_-]+\/?$/i;
     const REGEX_BILIBILI_AUDIO = /-1-302\d{2}\.m4s/i;
     const REGEX_AUDIO_PATH_TOKEN = /(?:^|[/_-])audio(?:[/_.-]|$)/i;
+    const INTERNAL_PROBE_ELS = new WeakSet();
     let activeSniffCount = 0;
     let activeProbeCount = 0;
     let activeManifestCount = 0;
@@ -570,6 +572,10 @@
                 const match = urlObj.pathname.match(/\/video\/tos\/[^/]+\/([^/]+\/[^/]+\/media-(?:video|audio)-[^/?#]+)/i);
                 if (match) return `douyinvod:${match[1].toLowerCase()}`;
             }
+            // 对常规 http/https 媒体忽略协议差异，避免 Mixed-Content 自动升级后同一资源重复出现
+            if (urlObj.protocol === 'http:' || urlObj.protocol === 'https:') {
+                return `//${urlObj.host}${urlObj.pathname}${urlObj.search}`;
+            }
         } catch (e) { }
         return url;
     }
@@ -597,6 +603,7 @@
         if (sessionId !== PAGE_SESSION_ID) return Promise.resolve(null);
         return new Promise((resolve) => {
             const media = document.createElement(type === 'video' ? 'video' : 'audio');
+            INTERNAL_PROBE_ELS.add(media);
             media.preload = 'metadata';
             media.muted = true;
             let settled = false;
@@ -952,14 +959,14 @@
                 }
             };
 
-            const regexUrl = /https?:\/\/[^"'\s<>\{\}\[\]\\]+\.(?:m3u8|mpd|mp4|flv|m4a|m4s)(?:\?[^"'\s<>\{\}\[\]\\]*)?/gi;
+            const regexUrl = new RegExp(`https?:\\/\\/[^"'\\s<>\\{\\}\\[\\]\\\\]+\\.(?:${EXTRACT_EXT_PATTERN})(?:\\?[^"'\\s<>\\{\\}\\[\\]\\\\]*)?`, 'gi');
             let match;
             while ((match = regexUrl.exec(cleanText)) !== null) {
                 handleMatch(match[0], false);
             }
 
             // 兼容协议相对媒体链接（如 //s36.bigcdn.cc/.../720.mp4），排除注释 /// 与已带协议头的 URL
-            const regexProtoRel = /(?<![a-z0-9:/])\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+\/[^"'\s<>\{\}\[\]\\]*\.(?:m3u8|mpd|mp4|flv|m4a|m4s)(?:\?[^"'\s<>\{\}\[\]\\]*)?/gi;
+            const regexProtoRel = new RegExp(`(?<![a-z0-9:/])\\/\\/[a-z0-9-]+(?:\\.[a-z0-9-]+)+\\/[^"'\\s<>\\{\\}\\[\\]\\\\]*\\.(?:${EXTRACT_EXT_PATTERN})(?:\\?[^"'\\s<>\\{\\}\\[\\]\\\\]*)?`, 'gi');
             while ((match = regexProtoRel.exec(cleanText)) !== null) {
                 handleMatch(match[0], true);
             }
@@ -1546,6 +1553,79 @@
             }
         } catch (e) {
             console.warn("MediaHunter: XHR hook skipped", e);
+        }
+
+        // 旁路监听 HTMLMediaElement.prototype.play，实时捕获脱离 DOM 的 new Audio() / 离屏 <video>
+        try {
+            const mediaProto = targetWin.HTMLMediaElement && targetWin.HTMLMediaElement.prototype;
+            if (mediaProto && typeof mediaProto.play === 'function') {
+                const originalPlay = mediaProto.play;
+                const captureMediaEl = (el, reqSession) => {
+                    if (!el || INTERNAL_PROBE_ELS.has(el) || PAGE_SESSION_ID !== reqSession) return;
+                    let liveSrc = el.currentSrc || el.src || (el.getAttribute && el.getAttribute('src')) || '';
+                    if (!liveSrc || /^(?:blob|data):/i.test(liveSrc)) return;
+                    try { liveSrc = new URL(liveSrc, document.baseURI).href; } catch (e) { return; }
+
+                    const isVideoEl = el.tagName === 'VIDEO';
+                    const isAudioEl = el.tagName === 'AUDIO';
+                    if (!isVideoEl && !isAudioEl) return;
+
+                    const submitFromEl = () => {
+                        if (PAGE_SESSION_ID !== reqSession) return;
+                        // 防止快速切歌时旧的 loadedmetadata 误配新歌曲的时长
+                        const cur = el.currentSrc || el.src || '';
+                        if (cur) {
+                            try {
+                                if (new URL(cur, document.baseURI).href !== liveSrc) return;
+                            } catch (e) { }
+                        }
+                        const fmt = detectFormat(liveSrc);
+                        let resGuessed = false;
+                        let res = (isVideoEl && el.videoWidth) ? getResolution(el.videoWidth, el.videoHeight) : '';
+                        if (!res && isVideoEl) {
+                            res = guessResolutionFromUrl(liveSrc);
+                            if (res) resGuessed = true;
+                        }
+                        handleMediaFound({
+                            url: liveSrc,
+                            type: isVideoEl ? 'video' : (fmt ? getMediaType(fmt, liveSrc) : 'audio'),
+                            ext: (fmt && fmt.ext) || (isVideoEl ? 'mp4' : 'mp3'),
+                            duration: (isFinite(el.duration) && el.duration > 0) ? el.duration : 0,
+                            width: isVideoEl ? (el.videoWidth || 0) : 0,
+                            height: isVideoEl ? (el.videoHeight || 0) : 0,
+                            resolution: res,
+                            resGuessed: resGuessed,
+                            referer: window.location.href,
+                            origin: window.location.origin
+                        });
+                        DOM_CACHE.set(el, liveSrc);
+                    };
+
+                    if (el.readyState >= 1) {
+                        submitFromEl();
+                    } else {
+                        el.addEventListener('loadedmetadata', submitFromEl, { once: true });
+                        const dk = getMediaDedupKey(liveSrc);
+                        if (!STATE.sniffedUrls.has(liveSrc) && !INFLIGHT_KEYS.has(dk)) {
+                            checkNetworkResource(liveSrc, null, reqSession);
+                        }
+                    }
+                };
+
+                mediaProto.play = exportToPage(function () {
+                    const reqSession = PAGE_SESSION_ID;
+                    const el = this;
+                    const ret = originalPlay.apply(this, arguments);
+                    try {
+                        setTimeout(() => {
+                            try { captureMediaEl(el, reqSession); } catch (e) { }
+                        }, 0);
+                    } catch (e) { }
+                    return ret;
+                });
+            }
+        } catch (e) {
+            console.warn("MediaHunter: HTMLMediaElement.play hook skipped", e);
         }
 
         const shouldIgnoreResourceUrl = (url) => !url || (REGEX_IGNORE_URLS.test(url) && !FORCE_M3U8_URLS.has(url) && !FORCE_MPD_URLS.has(url));
