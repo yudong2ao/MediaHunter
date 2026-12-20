@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         MediaHunter 媒体猎手 (V8.3.13 分辨率准确性与锚点防误清空优化)
+// @name         MediaHunter 媒体猎手 (V8.3.14 稳健性性能与离屏音频嗅探优化)
 // @namespace    http://tampermonkey.net/
-// @version      8.3.13
-// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V8.3.13] 修复多 source 分辨率错标与 syncDomRes 护栏、新增持久切换监听与协议相对 URL 提取，并忽略页内锚点 hash 变化避免误清空已嗅探资源。
+// @version      8.3.14
+// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V8.3.14] 落地 P0/P1 稳健性与性能优化（防崩溃、防槽位/内存泄漏、前置过滤与安全合并），优化音视频判别与清晰度排序，补全音频格式提取并新增离屏媒体 play() 实时监听，移除 ENABLE_PAGE_HOOK 开关。
 // @author       yudong2ao & Gemini
 // @match        *://*/*
 // @grant        GM_setClipboard
