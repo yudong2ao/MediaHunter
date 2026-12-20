@@ -23,8 +23,6 @@
         sniffedUrls: new Set()
     };
 
-    // 主世界 Hook 总开关：设为 false 可一键回退至纯沙箱 + PerformanceObserver 兜底模式
-    const ENABLE_PAGE_HOOK = true;
     const PAGE_WIN = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
     const MAX_CONCURRENT_SNIFFS = 6;
     const MAX_CONCURRENT_PROBES = 3;
@@ -1304,8 +1302,8 @@
             return !url || /^(?:data|blob|chrome-extension|moz-extension):/i.test(url);
         };
 
-        // 主世界安全旁路挂载：优先挂到 unsafeWindow，失败时自动降级到沙箱与 PerformanceObserver
-        const targetWin = ENABLE_PAGE_HOOK ? PAGE_WIN : window;
+        // 主世界安全旁路挂载：优先挂到 unsafeWindow，不可用时自动回退到沙箱 window 与 PerformanceObserver
+        const targetWin = PAGE_WIN;
 
         try {
             const originalFetch = targetWin.fetch;
@@ -2428,7 +2426,7 @@
             }
         };
 
-        const targetWin = ENABLE_PAGE_HOOK ? PAGE_WIN : window;
+        const targetWin = PAGE_WIN;
         try {
             const targetHistory = targetWin.history;
             if (targetHistory && typeof targetHistory.pushState === 'function') {
