@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         MediaHunter 媒体猎手 (V8.3.11 并发性能与死循环修复)
+// @name         MediaHunter 媒体猎手 (V8.3.12 动态请求头防盗链优化)
 // @namespace    http://tampermonkey.net/
-// @version      8.3.11
-// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V8.3.11] 修复 BitReader.readUEG 死循环并跳过加密/fMP4 首片 SPS 扫描，限制元数据探测与清单解析并发（正片优先），消除重复重试与全文扫描阻塞开销。
+// @version      8.3.12
+// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V8.3.12] 移除全局写死 Sec-Fetch-* 请求头，统一由 buildYtDlpArgs 按真实同源/同站/跨站关系与资源类型动态注入。
 // @author       yudong2ao & Gemini
 // @match        *://*/*
 // @grant        GM_setClipboard
@@ -1687,6 +1687,75 @@
         return [...pageList, ...m3u8List, ...normalList];
     }
 
+    const MULTI_PART_TLDS = new Set([
+        'co.uk', 'org.uk', 'ac.uk', 'gov.uk',
+        'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn',
+        'com.hk', 'com.tw', 'org.tw', 'net.tw',
+        'co.jp', 'ne.jp', 'or.jp', 'ac.jp', 'go.jp',
+        'com.au', 'net.au', 'org.au',
+        'co.kr', 'or.kr', 'com.sg', 'com.br', 'co.in', 'co.nz', 'com.mx', 'com.tr'
+    ]);
+
+    // 提取主注册域（eTLD+1），用于准确区分 same-site 与 cross-site
+    function getRegistrableSite(hostname) {
+        if (!hostname) return '';
+        const h = hostname.toLowerCase().replace(/\.$/, '');
+        if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) || h.includes(':')) return h;
+        const parts = h.split('.').filter(Boolean);
+        if (parts.length <= 2) return h;
+        const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+        if (MULTI_PART_TLDS.has(lastTwo) && parts.length >= 3) {
+            return parts.slice(-3).join('.');
+        }
+        return lastTwo;
+    }
+
+    function getSecFetchSite(targetUrl, refererUrl) {
+        try {
+            const t = new URL(targetUrl);
+            const r = new URL(refererUrl);
+            if (t.origin === r.origin) return 'same-origin';
+            if (t.protocol === r.protocol && getRegistrableSite(t.hostname) === getRegistrableSite(r.hostname)) {
+                return 'same-site';
+            }
+            return 'cross-site';
+        } catch (e) {
+            return 'cross-site';
+        }
+    }
+
+    // 统一构建 yt-dlp 命令行参数，按真实站点关系动态注入 Sec-Fetch-* 与 Origin 头
+    function buildYtDlpArgs(media, downloadExt) {
+        const targetUrl = media.url;
+        const safeTitle = (media.title || "未命名媒体").replace(/[\r\n"'|&<>*:?/\\]/g, ' ').trim();
+        const refererUrl = media.referer || window.location.href;
+        const refererOrigin = media.origin || window.location.origin;
+
+        const asciiTargetUrl = targetUrl.replace(/[^\x00-\x7F]/g, c => encodeURIComponent(c));
+        const asciiRefererUrl = refererUrl.replace(/[^\x00-\x7F]/g, c => encodeURIComponent(c));
+
+        const headerParts = [];
+        if (media.isPageUrl) {
+            // 原生 PAGE 通道由 yt-dlp 内置 Extractor 自行处理多跳请求，不强行覆写 Sec-Fetch-*
+            headerParts.push(`--add-header "Origin: ${refererOrigin}"`);
+        } else {
+            const isManifest = media.ext === 'm3u8' || media.ext === 'mpd';
+            const secFetchSite = getSecFetchSite(asciiTargetUrl, asciiRefererUrl);
+            const secFetchDest = isManifest ? 'empty' : (media.type === 'audio' ? 'audio' : 'video');
+            const secFetchMode = isManifest ? 'cors' : 'no-cors';
+
+            if (secFetchSite === 'cross-site' || isManifest) {
+                headerParts.push(`--add-header "Origin: ${refererOrigin}"`);
+            }
+            headerParts.push(`--add-header "Sec-Fetch-Dest: ${secFetchDest}"`);
+            headerParts.push(`--add-header "Sec-Fetch-Mode: ${secFetchMode}"`);
+            headerParts.push(`--add-header "Sec-Fetch-Site: ${secFetchSite}"`);
+        }
+
+        const cmdArgs = `"${asciiTargetUrl}" --referer "${asciiRefererUrl}" ${headerParts.join(' ')} --trim-filenames 200 -o "${safeTitle}_%(id)s.${downloadExt}"`;
+        return { safeTitle, cmdArgs };
+    }
+
     function renderCards() {
         const container = shadowRoot ? shadowRoot.getElementById('mh-content') : null;
         if (!container) return;
@@ -1752,15 +1821,7 @@
             btnCopy.onclick = (e) => {
                 const isAlt = e.altKey;
                 if (isAlt) {
-                    let targetUrl = media.url;
-                    let safeTitle = (media.title || "未命名媒体").replace(/[\r\n"'|&<>*:?/\\]/g, ' ').trim();
-                    const refererUrl = media.referer || window.location.href;
-                    const refererOrigin = media.origin || window.location.origin;
-
-                    const asciiTargetUrl = targetUrl.replace(/[^\x00-\x7F]/g, c => encodeURIComponent(c));
-                    const asciiRefererUrl = refererUrl.replace(/[^\x00-\x7F]/g, c => encodeURIComponent(c));
-
-                    const cmdArgs = `"${asciiTargetUrl}" --referer "${asciiRefererUrl}" --add-header "Origin: ${refererOrigin}" --trim-filenames 200 -o "${safeTitle}_%(id)s.${downloadExt}"`;
+                    const { cmdArgs } = buildYtDlpArgs(media, downloadExt);
 
                     GM_setClipboard(`yt-dlp ${cmdArgs}`);
                     media._copyText = "Copied";
@@ -1782,15 +1843,7 @@
 
             const btnDl = card.querySelector(`#mh-dl-${media.id}`);
             btnDl.onclick = (e) => {
-                let targetUrl = media.url;
-                let safeTitle = (media.title || "未命名媒体").replace(/[\r\n"'|&<>*:?/\\]/g, ' ').trim();
-                const refererUrl = media.referer || window.location.href;
-                const refererOrigin = media.origin || window.location.origin;
-
-                const asciiTargetUrl = targetUrl.replace(/[^\x00-\x7F]/g, c => encodeURIComponent(c));
-                const asciiRefererUrl = refererUrl.replace(/[^\x00-\x7F]/g, c => encodeURIComponent(c));
-
-                const cmdArgs = `"${asciiTargetUrl}" --referer "${asciiRefererUrl}" --add-header "Origin: ${refererOrigin}" --trim-filenames 200 -o "${safeTitle}_%(id)s.${downloadExt}"`;
+                const { safeTitle, cmdArgs } = buildYtDlpArgs(media, downloadExt);
 
                 GM_xmlhttpRequest({
                     method: "POST",
