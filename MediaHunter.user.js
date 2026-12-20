@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         MediaHunter 媒体猎手 (V8.3.12 动态请求头防盗链优化)
+// @name         MediaHunter 媒体猎手 (V8.3.13 分辨率准确性与锚点防误清空优化)
 // @namespace    http://tampermonkey.net/
-// @version      8.3.12
-// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V8.3.12] 移除全局写死 Sec-Fetch-* 请求头，统一由 buildYtDlpArgs 按真实同源/同站/跨站关系与资源类型动态注入。
+// @version      8.3.13
+// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V8.3.13] 修复多 source 分辨率错标与 syncDomRes 护栏、新增持久切换监听与协议相对 URL 提取，并忽略页内锚点 hash 变化避免误清空已嗅探资源。
 // @author       yudong2ao & Gemini
 // @match        *://*/*
 // @grant        GM_setClipboard
@@ -142,6 +142,7 @@
     let PAGE_SESSION_ID = Date.now();
     let PAGE_START_TIME = window.performance ? window.performance.now() : 0;
     let DOM_CACHE = new WeakMap();
+    const BOUND_MEDIA_ELS = new WeakSet();
     const GLOBAL_EXTRACTED_TEXT_URLS = new Set();
     const IS_TOP = window === window.top;
     let isRenderPending = false;
@@ -834,18 +835,33 @@
             if (sourceSessionId !== PAGE_SESSION_ID) return;
 
             const cleanText = needsUnescape ? text.replace(/\\\//g, '/') : text;
-            const regexUrl = /https?:\/\/[^"'\s<>\{\}\[\]\\]+\.(?:m3u8|mpd|mp4|flv|m4a|m4s)(?:\?[^"'\s<>\{\}\[\]\\]*)?/gi;
-            let match;
-            while ((match = regexUrl.exec(cleanText)) !== null) {
-                let cleanUrl = match[0].replace(/&amp;/gi, '&');
-                cleanUrl = cleanUrl.replace(/\\u0026/gi, '&');
-
+            const handleMatch = (rawUrl, isProtocolRelative) => {
+                let cleanUrl = rawUrl.replace(/&amp;/gi, '&').replace(/\\u0026/gi, '&');
+                if (isProtocolRelative) {
+                    try {
+                        cleanUrl = new URL(cleanUrl, document.baseURI).href;
+                    } catch (e) {
+                        return;
+                    }
+                }
                 if (!GLOBAL_EXTRACTED_TEXT_URLS.has(cleanUrl)) {
                     GLOBAL_EXTRACTED_TEXT_URLS.add(cleanUrl);
                     if (!STATE.sniffedUrls.has(cleanUrl) && !INFLIGHT_URLS.has(cleanUrl)) {
                         checkNetworkResource(cleanUrl, null, sourceSessionId);
                     }
                 }
+            };
+
+            const regexUrl = /https?:\/\/[^"'\s<>\{\}\[\]\\]+\.(?:m3u8|mpd|mp4|flv|m4a|m4s)(?:\?[^"'\s<>\{\}\[\]\\]*)?/gi;
+            let match;
+            while ((match = regexUrl.exec(cleanText)) !== null) {
+                handleMatch(match[0], false);
+            }
+
+            // 兼容协议相对媒体链接（如 //s36.bigcdn.cc/.../720.mp4），排除注释 /// 与已带协议头的 URL
+            const regexProtoRel = /(?<![a-z0-9:/])\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+\/[^"'\s<>\{\}\[\]\\]*\.(?:m3u8|mpd|mp4|flv|m4a|m4s)(?:\?[^"'\s<>\{\}\[\]\\]*)?/gi;
+            while ((match = regexProtoRel.exec(cleanText)) !== null) {
+                handleMatch(match[0], true);
             }
         }, { timeout: 2000 });
     }
@@ -867,6 +883,35 @@
         if (durChanged) scheduleRender();
     }
 
+    // 校验 URL 猜测分辨率与播放器真实宽高是否相容，防止低清直链被高清播放器分辨率错标
+    function isResCompatibleWithGuess(guessedRes, activeWidth, activeHeight) {
+        if (!guessedRes) return true;
+        if (!activeWidth || !activeHeight) return false;
+        const upper = String(guessedRes).trim().toUpperCase();
+
+        const wxH = upper.match(/^(\d{3,4})X(\d{3,4})$/);
+        if (wxH) {
+            const gw = parseInt(wxH[1], 10);
+            const gh = parseInt(wxH[2], 10);
+            return Math.abs(activeWidth - gw) / gw <= 0.08 && Math.abs(activeHeight - gh) / gh <= 0.08;
+        }
+
+        let targetPx = 0;
+        if (upper === '8K') targetPx = 4320;
+        else if (upper === '4K') targetPx = 2160;
+        else if (upper === '2K') targetPx = 1440;
+        else {
+            const matchP = upper.match(/^(\d{3,4})P$/);
+            if (matchP) targetPx = parseInt(matchP[1], 10);
+        }
+        if (!targetPx) return true;
+
+        // 误差严格收紧在 8% 内（避免如 360P 被竖屏 404x720 误匹配：|404-360|/360 ≈ 12.2%）
+        const matchH = Math.abs(activeHeight - targetPx) / targetPx <= 0.08;
+        const matchW = activeHeight > activeWidth && Math.abs(activeWidth - targetPx) / targetPx <= 0.08;
+        return matchH || matchW;
+    }
+
     function syncDomRes(activeRes, activeWidth, activeHeight, activeDuration) {
         if (!activeRes || !activeDuration || activeDuration <= 0) return;
         updateActiveVideoInfo(activeDuration, activeWidth, activeHeight, true);
@@ -875,11 +920,13 @@
         // 筛选出所有与当前正在播放的媒体时长相近（相差在 1 秒以内）的已嗅探资源
         let candidates = videos.filter(m => m.duration > 0 && Math.abs(m.duration - activeDuration) <= 1);
 
-        // 当且仅当列表里有且仅有一个候选资源时，才进行分辨率反向同步
+        // 当且仅当列表里有且仅有一个候选资源时，才进行分辨率反向同步；且不能覆盖冲突的 URL 清晰度猜值
         if (candidates.length === 1) {
             let m = candidates[0];
-            if (!m.resolution || m.resGuessed) {
+            if (!m.resolution || (m.resGuessed && isResCompatibleWithGuess(m.resolution, activeWidth, activeHeight))) {
                 m.resolution = activeRes;
+                m.width = activeWidth || m.width || 0;
+                m.height = activeHeight || m.height || 0;
                 m.resGuessed = false;
                 scheduleRender();
             }
@@ -910,7 +957,65 @@
         ];
 
         mediaElements.forEach(el => {
-            if (el.tagName === 'VIDEO' && el.videoWidth && el.videoHeight) {
+            const isVideoEl = el.tagName === 'VIDEO';
+            const isAudioEl = el.tagName === 'AUDIO';
+            const isSourceEl = el.tagName === 'SOURCE';
+
+            // 长期绑定轻量事件监听（WeakSet 防重），确保超过 120s 轮询周期后切换清晰度仍可即时捕获
+            if ((isVideoEl || isAudioEl) && !BOUND_MEDIA_ELS.has(el)) {
+                BOUND_MEDIA_ELS.add(el);
+                let switchTimer = null;
+                const onMediaSwitch = () => {
+                    if (switchTimer) clearTimeout(switchTimer);
+                    switchTimer = setTimeout(() => {
+                        const liveSession = PAGE_SESSION_ID;
+                        let liveSrc = el.currentSrc || el.src || el.getAttribute('src');
+                        if (liveSrc && !liveSrc.startsWith('blob:')) {
+                            try { liveSrc = new URL(liveSrc, document.baseURI).href; } catch (e) { liveSrc = ''; }
+                        } else {
+                            liveSrc = '';
+                        }
+                        if (liveSrc && el.readyState >= 1) {
+                            const fmt = detectFormat(liveSrc);
+                            let resGuessed = false;
+                            let res = (isVideoEl && el.videoWidth) ? getResolution(el.videoWidth, el.videoHeight) : '';
+                            if (!res) {
+                                res = guessResolutionFromUrl(liveSrc);
+                                if (res) resGuessed = true;
+                            }
+                            handleMediaFound({
+                                url: liveSrc,
+                                type: isVideoEl ? 'video' : 'audio',
+                                ext: (fmt && fmt.ext) || (isVideoEl ? 'mp4' : 'mp3'),
+                                duration: (isFinite(el.duration) && el.duration > 0) ? el.duration : 0,
+                                width: isVideoEl ? (el.videoWidth || 0) : 0,
+                                height: isVideoEl ? (el.videoHeight || 0) : 0,
+                                resolution: res,
+                                resGuessed: resGuessed,
+                                referer: window.location.href,
+                                origin: window.location.origin
+                            });
+                            DOM_CACHE.set(el, liveSrc);
+                        }
+                        if (isVideoEl && el.videoWidth && el.videoHeight && isFinite(el.duration) && el.duration > 0) {
+                            const liveRes = getResolution(el.videoWidth, el.videoHeight);
+                            if (IS_TOP) {
+                                updateActiveVideoInfo(el.duration, el.videoWidth, el.videoHeight, false);
+                                syncDomRes(liveRes, el.videoWidth, el.videoHeight, el.duration);
+                            } else {
+                                window.top.postMessage({ type: 'MH_SYNC_DOM_RES', resolution: liveRes, width: el.videoWidth, height: el.videoHeight, duration: el.duration }, '*');
+                            }
+                        }
+                        if (PAGE_SESSION_ID === liveSession && liveSrc && !(el.readyState >= 1 && (!isVideoEl || el.videoWidth > 0)) && !STATE.sniffedUrls.has(liveSrc) && !INFLIGHT_URLS.has(liveSrc)) {
+                            checkNetworkResource(liveSrc, null, liveSession);
+                        }
+                    }, 150);
+                };
+                el.addEventListener('loadedmetadata', onMediaSwitch);
+                el.addEventListener('play', onMediaSwitch);
+            }
+
+            if (isVideoEl && el.videoWidth && el.videoHeight) {
                 let area = el.videoWidth * el.videoHeight;
                 const isBetterArea = area > maxArea;
                 const isSameAreaPlaying = area === maxArea && activeVideoEl && activeVideoEl.paused && !el.paused;
@@ -920,16 +1025,33 @@
                 }
             }
 
-            let src = el.src || el.currentSrc || el.getAttribute('src');
+            // video/audio 优先读取真实播放地址 currentSrc；source 读取自身 src 属性
+            let src = isSourceEl ? (el.src || el.getAttribute('src')) : (el.currentSrc || el.src || el.getAttribute('src'));
             if (!src || src.startsWith('blob:')) return;
             try { src = new URL(src, document.baseURI).href; } catch (e) { return; }
 
             if (DOM_CACHE.get(el) === src) return;
-            DOM_CACHE.set(el, src);
 
             let format = detectFormat(src);
-            const isVideo = el.tagName === 'VIDEO' || (el.tagName === 'SOURCE' && el.parentElement?.tagName === 'VIDEO');
-            const targetEl = el.tagName === 'SOURCE' ? el.parentElement : el;
+            const isVideo = isVideoEl || (isSourceEl && el.parentElement?.tagName === 'VIDEO');
+            const targetEl = isSourceEl ? el.parentElement : el;
+
+            // 非当前正在播放的 <source> 严禁借用父 <video> 的宽高与时长，改为独立探测自身元数据
+            if (isSourceEl && targetEl) {
+                let activeCurrentSrc = '';
+                if (targetEl.currentSrc && !targetEl.currentSrc.startsWith('blob:')) {
+                    try { activeCurrentSrc = new URL(targetEl.currentSrc, document.baseURI).href; } catch (e) { }
+                }
+                if (!activeCurrentSrc || src !== activeCurrentSrc) {
+                    DOM_CACHE.set(el, src);
+                    if (!STATE.sniffedUrls.has(src) && !INFLIGHT_URLS.has(src)) {
+                        checkNetworkResource(src, el.type || null, currentSession);
+                    }
+                    return;
+                }
+            }
+
+            DOM_CACHE.set(el, src);
 
             const submitMediaItem = (finalExt) => {
                 const createMediaItem = () => {
@@ -943,7 +1065,7 @@
 
                     return {
                         url: src, type: isVideo ? 'video' : 'audio', ext: finalExt || (isVideo ? 'mp4' : 'mp3'),
-                        duration: (targetEl && targetEl.duration) || 0,
+                        duration: (targetEl && isFinite(targetEl.duration) && targetEl.duration > 0) ? targetEl.duration : 0,
                         width: targetEl ? (targetEl.videoWidth || 0) : 0,
                         height: targetEl ? (targetEl.videoHeight || 0) : 0,
                         resolution: res,
@@ -1963,15 +2085,34 @@
         });
     };
 
+    // 规范化路由键：保留 origin + pathname + search，仅在 #/ 或 #!/ Hash 路由时保留 hash，
+    // 忽略 #show-related 等页内锚点与状态片段变化，避免误清空已嗅探资源
+    function getRouteKey(rawUrl) {
+        try {
+            const u = new URL(rawUrl, window.location.href);
+            const hash = u.hash || '';
+            const isHashRoute = hash.startsWith('#/') || hash.startsWith('#!/');
+            return u.origin + u.pathname + u.search + (isHashRoute ? hash : '');
+        } catch (e) {
+            const s = String(rawUrl || '');
+            const hashIdx = s.indexOf('#');
+            if (hashIdx === -1) return s;
+            const hash = s.slice(hashIdx);
+            const isHashRoute = hash.startsWith('#/') || hash.startsWith('#!/');
+            return isHashRoute ? s : s.slice(0, hashIdx);
+        }
+    }
+
     function setupSPAHandling() {
         if (spaHandlingInitialized) return;
         spaHandlingInitialized = true;
 
-        let lastUrl = window.location.href;
+        let lastRouteKey = getRouteKey(window.location.href);
 
         const handleUrlChange = () => {
-            if (window.location.href !== lastUrl) {
-                lastUrl = window.location.href;
+            const nextRouteKey = getRouteKey(window.location.href);
+            if (nextRouteKey !== lastRouteKey) {
+                lastRouteKey = nextRouteKey;
 
                 if (STATE.isPopupOpen) {
                     STATE.isPopupOpen = false;
@@ -2038,6 +2179,7 @@
         }
 
         window.addEventListener('popstate', handleUrlChange);
+        window.addEventListener('hashchange', handleUrlChange);
         window.addEventListener('yt-navigate-finish', handleUrlChange);
         window.addEventListener('spfdone', handleUrlChange);
 
