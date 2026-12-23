@@ -1,6 +1,6 @@
 # 🎯 MediaHunter (媒体猎手)
 
-![Version](https://img.shields.io/badge/Version-Front_v8.3.14_|_Back_v1.9.17-blue.svg)
+![Version](https://img.shields.io/badge/Version-Front_v8.6.1_|_Back_v2.2-blue.svg)
 ![Platform](https://img.shields.io/badge/Platform-Windows_10%2F11-lightgrey.svg)
 ![Architecture](https://img.shields.io/badge/Architecture-Local_API-success.svg)
 
@@ -78,10 +78,11 @@
 
 1. **📋 复制直链**
    * **单击“复制”按钮**：将视频流的真实 URL 复制到剪贴板。适合复制到mpv、N_m3u8DL-RE中播放与下载。
-2. **📥 静默下载**
-   * **单击“下载”按钮**：将下载任务投递至本地下载器，并开始后台下载。
+2. **📥 静默下载 / 直播录制**
+   * **单击“下载”或“录制”按钮**：将点播下载或直播录制任务投递至本地服务后台执行并自动收起面板（零打扰）。直播卡片自动标记红色 **`LIVE`**，默认保持流原生容器（如 `.ts` / `.flv`）。
+   * **通知中心进度与优雅停录**：按 `Win + N` 打开 Windows 11 右侧通知中心即可实时查看下载百分比或直播录制时长/体积/速率，直接点击通知内的 **「停止录制」/「停止下载」** 按钮即可安全收尾（直播产物会自动去掉 `.part` 并从 `temp` 搬迁至 `downloads` 最终目录）。
 3. **💻 复制带参直链**
-   * **Alt + 单击“复制”按钮**：复制一条携带Referer、Origin伪装头、文件名等参数的 `yt-dlp` 下载命令，方便您在终端中手动调试。
+   * **Alt + 单击“复制”按钮**：复制一条携带Referer、Origin伪装头、文件名等参数的 `yt-dlp` 下载命令（直播流自动附带 `--limit-rate 100M`、`--no-embed-metadata` 及 HLS 流式 `--hls-use-mpegts`），方便您在终端中手动调试。
 
 ---
 

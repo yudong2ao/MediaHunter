@@ -2,4 +2,6 @@ contexts/
 history/
 local_conf/
 logs/
+runtime/
+StopTask.exe
 yt-dlp.exe
