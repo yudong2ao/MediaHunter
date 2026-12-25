@@ -31,6 +31,35 @@ $MAX_CACHE_CHUNK_BYTES = 16777216 # 16MB 单块上限
 $iconPath = Join-Path $PSScriptRoot "icon.png"
 $toastAppId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
 $script:CacheToastState = @{}
+# HttpListener 单线程同步处理请求，可安全复用 64KB 写盘缓冲区与 WinRT 通知对象
+$script:ChunkBuffer = New-Object byte[] 65536
+$script:ToastWinRtLoaded = $false
+$script:ToastNotifier = $null
+$script:ToastDictItemIndexer = $null
+
+function Ensure-ToastWinRt {
+    if (-not $script:ToastWinRtLoaded) {
+        try {
+            [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+            [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null
+            $script:ToastWinRtLoaded = $true
+        } catch {
+            return $false
+        }
+    }
+    if ($null -eq $script:ToastNotifier) {
+        try {
+            $script:ToastNotifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($toastAppId)
+        } catch {}
+    }
+    if ($null -eq $script:ToastDictItemIndexer) {
+        try {
+            $dictType = [System.Collections.Generic.IDictionary[string, string]]
+            $script:ToastDictItemIndexer = $dictType.GetProperty("Item")
+        } catch {}
+    }
+    return ($null -ne $script:ToastNotifier)
+}
 
 function Format-CacheSize {
     param([long]$Bytes)
@@ -84,8 +113,7 @@ function Send-CacheToast {
         [string]$ProgressStatus
     )
     try {
-        [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-        [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null
+        if (-not (Ensure-ToastWinRt)) { return }
 
         $statusText = [System.Security.SecurityElement]::Escape("开始缓存捕捉（点 ∨ 保存合并）")
         $titleText = [System.Security.SecurityElement]::Escape($Title)
@@ -110,9 +138,7 @@ function Send-CacheToast {
 
         $toast = [Windows.UI.Notifications.ToastNotification]::new($xmlDoc)
         $toastData = [Windows.UI.Notifications.NotificationData]::new()
-        $dictType = [System.Collections.Generic.IDictionary[string, string]]
-        $indexer = $dictType.GetProperty("Item")
-        $indexer.SetValue($toastData.Values, $ProgressStatus, [object[]]@("progressStatus"))
+        $script:ToastDictItemIndexer.SetValue($toastData.Values, $ProgressStatus, [object[]]@("progressStatus"))
         $toastData.SequenceNumber = [uint32]0
         $toast.Data = $toastData
         $toast.Tag = $CacheId.Substring(0, [math]::Min($CacheId.Length, 64))
@@ -120,8 +146,7 @@ function Send-CacheToast {
         # 与点播/直播通知对齐：静默挂入 Win11 右侧通知中心（不弹右下角横幅），保留进度与「保存合并」按钮
         $toast.SuppressPopup = $true
 
-        $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($toastAppId)
-        $notifier.Show($toast)
+        $script:ToastNotifier.Show($toast)
     } catch {}
 }
 
@@ -132,22 +157,19 @@ function Update-CacheToastStatus {
         [int]$Seq
     )
     try {
-        [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+        if (-not (Ensure-ToastWinRt)) { return }
         $data = [Windows.UI.Notifications.NotificationData]::new()
-        $dictType = [System.Collections.Generic.IDictionary[string, string]]
-        $indexer = $dictType.GetProperty("Item")
-        $indexer.SetValue($data.Values, $Status, [object[]]@("progressStatus"))
+        $script:ToastDictItemIndexer.SetValue($data.Values, $Status, [object[]]@("progressStatus"))
         $data.SequenceNumber = [uint32]([math]::Max(1, $Seq))
         $safeTag = $CacheId.Substring(0, [math]::Min($CacheId.Length, 64))
-        $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($toastAppId)
-        [void]$notifier.Update($data, $safeTag, "MediaHunter")
+        [void]$script:ToastNotifier.Update($data, $safeTag, "MediaHunter")
     } catch {}
 }
 
 function Remove-CacheToast {
     param([string]$CacheId)
     try {
-        [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+        if (-not (Ensure-ToastWinRt)) { return }
         $safeTag = $CacheId.Substring(0, [math]::Min($CacheId.Length, 64))
         [Windows.UI.Notifications.ToastNotificationManager]::History.Remove($safeTag, "MediaHunter", $toastAppId)
     } catch {}
@@ -160,8 +182,7 @@ function Send-SimpleToast {
         [string]$Body
     )
     try {
-        [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-        [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null
+        if (-not (Ensure-ToastWinRt)) { return }
         $safeTitle = [System.Security.SecurityElement]::Escape($Title)
         $safeBody = [System.Security.SecurityElement]::Escape($Body)
         $xmlString = "<toast><visual><binding template=`"ToastGeneric`">"
@@ -180,8 +201,7 @@ function Send-SimpleToast {
         $toast.Tag = "mh_msg_" + ([guid]::NewGuid().ToString("N").Substring(0, 8))
         $toast.Group = "MediaHunter"
         $toast.ExpirationTime = [System.DateTimeOffset]::Now.AddHours(6)
-        $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($toastAppId)
-        $notifier.Show($toast)
+        $script:ToastNotifier.Show($toast)
     } catch {}
 }
 
@@ -199,15 +219,14 @@ function Clear-ExpiredCacheDirs {
     } catch {}
 }
 
-# 生成缓存轨道对应磁盘路径（仅放行白名单扩展名）
+# 生成缓存轨道对应磁盘路径（调用方已完成白名单扩展名校验）
 function Resolve-CacheTrackFile {
     param(
         [string]$CacheDir,
         [string]$TrackId,
         [string]$Ext
     )
-    $safeExt = if ($Ext -match '^(?:mp4|m4a|webm|mkv|ts|flv|aac|ogg)$') { $Ext } else { "mp4" }
-    return Join-Path $CacheDir "${TrackId}.${safeExt}"
+    return Join-Path $CacheDir "${TrackId}.${Ext}"
 }
 
 function Send-JsonResponse {
@@ -479,16 +498,15 @@ while ($listener.IsListening) {
                 $fs = $null
                 try {
                     $fs = New-Object System.IO.FileStream($trackFile, $fileMode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
-                    $buf = New-Object byte[] 65536
                     while ($true) {
-                        $read = $request.InputStream.Read($buf, 0, $buf.Length)
+                        $read = $request.InputStream.Read($script:ChunkBuffer, 0, $script:ChunkBuffer.Length)
                         if ($read -le 0) { break }
                         $totalWritten += $read
                         if ($totalWritten -gt $MAX_CACHE_CHUNK_BYTES) {
                             $tooLarge = $true
                             break
                         }
-                        $fs.Write($buf, 0, $read)
+                        $fs.Write($script:ChunkBuffer, 0, $read)
                     }
                     $fs.Flush()
                 } finally {
@@ -852,10 +870,6 @@ while ($listener.IsListening) {
                 if ($isFromToast) {
                     # 通知中心触发时先落盘 merge.req，保留轨道 ID 为空交由 Worker 最多等待 2.5s 让前端刷完尾块后再选轨
                     Write-AtomicJson -TargetPath (Join-Path $targetCacheDir "merge.req") -Data ([ordered]@{ requestedAt = (Get-Date).ToString("o") })
-                } elseif ([string]::IsNullOrWhiteSpace($videoTrackId) -and [string]::IsNullOrWhiteSpace($audioTrackId)) {
-                    Send-JsonResponse -Response $response -StatusCode 400 -JsonBody '{"status":"error","message":"no track selected"}'
-                    $response.Close()
-                    continue
                 }
                 if ($script:CacheToastState.ContainsKey($cacheId)) { $script:CacheToastState.Remove($cacheId) }
 

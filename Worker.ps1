@@ -2,10 +2,6 @@
 # Version: 2.6 Win11 通知中心停止按钮 + AV1/VP9 自动切 MKV + 双轨无损合并 + MSE 缓存 -shortest 尾端对齐、真实关键帧缺段检测与通知合并等待刷盘
 # 兼容基线：Windows PowerShell 5.1 / UTF-8 with BOM
 
-function Decode-B64String($b64) {
-    return [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
-}
-
 function Write-AtomicJson {
     param(
         [string]$TargetPath,
@@ -402,6 +398,299 @@ function Resolve-MediaTool {
         if (Test-Path -LiteralPath $localTool) { return $localTool }
     }
     return $ToolName
+}
+
+# 无损重排与去重 fMP4 分片（内联 C# 5 字节级实现，加速数百 MB 以上乱序大文件并保持零误差）
+function Sort-Fmp4FragmentsByTfdt {
+    param([string]$InputPath)
+    if ([string]::IsNullOrWhiteSpace($InputPath) -or -not (Test-Path -LiteralPath $InputPath)) { return $InputPath }
+    $ext = ([System.IO.Path]::GetExtension($InputPath)).ToLower()
+    if ($ext -ne ".mp4" -and $ext -ne ".m4a") { return $InputPath }
+
+    try {
+        if (-not ("MhFmp4Sorter" -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+public static class MhFmp4Sorter {
+    private struct RangeItem {
+        public long Offset;
+        public long Length;
+        public RangeItem(long offset, long length) {
+            Offset = offset;
+            Length = length;
+        }
+    }
+
+    private struct FragmentItem {
+        public ulong Tfdt;
+        public long MdatLen;
+        public int Seq;
+        public long Offset;
+        public long Length;
+    }
+
+    private static uint ReadBE32(byte[] buf, int off) {
+        return ((uint)buf[off] << 24)
+            | ((uint)buf[off + 1] << 16)
+            | ((uint)buf[off + 2] << 8)
+            | (uint)buf[off + 3];
+    }
+
+    private static ulong ReadBE64(byte[] buf, int off) {
+        ulong hi = ReadBE32(buf, off);
+        ulong lo = ReadBE32(buf, off + 4);
+        return (hi << 32) | lo;
+    }
+
+    private static bool IsBoxType(byte[] buf, int off, byte a, byte b, byte c, byte d) {
+        return buf[off] == a && buf[off + 1] == b && buf[off + 2] == c && buf[off + 3] == d;
+    }
+
+    private static bool TryGetMoofTfdt(byte[] moofBytes, int len, int headerLen, out ulong tfdt) {
+        tfdt = 0;
+        int pos = headerLen;
+        while (pos + 8 <= len) {
+            ulong boxSize = ReadBE32(moofBytes, pos);
+            int subHdr = 8;
+            if (boxSize == 1) {
+                if (pos + 16 > len) break;
+                boxSize = ReadBE64(moofBytes, pos + 8);
+                subHdr = 16;
+            } else if (boxSize == 0) {
+                boxSize = (ulong)(len - pos);
+            }
+            if (boxSize < (ulong)subHdr || (ulong)pos + boxSize > (ulong)len) break;
+            if (IsBoxType(moofBytes, pos + 4, (byte)'t', (byte)'r', (byte)'a', (byte)'f')) {
+                int tEnd = (int)((ulong)pos + boxSize);
+                int cPos = pos + subHdr;
+                while (cPos + 8 <= tEnd) {
+                    ulong cSize = ReadBE32(moofBytes, cPos);
+                    int cHdr = 8;
+                    if (cSize == 1) {
+                        if (cPos + 16 > tEnd) break;
+                        cSize = ReadBE64(moofBytes, cPos + 8);
+                        cHdr = 16;
+                    } else if (cSize == 0) {
+                        cSize = (ulong)(tEnd - cPos);
+                    }
+                    if (cSize < (ulong)cHdr || (ulong)cPos + cSize > (ulong)tEnd) break;
+                    if (IsBoxType(moofBytes, cPos + 4, (byte)'t', (byte)'f', (byte)'d', (byte)'t')) {
+                        int verPos = cPos + cHdr;
+                        if (verPos + 8 <= tEnd) {
+                            byte ver = moofBytes[verPos];
+                            if (ver == 0) {
+                                tfdt = ReadBE32(moofBytes, verPos + 4);
+                                return true;
+                            }
+                            if (ver == 1 && verPos + 12 <= tEnd) {
+                                tfdt = ReadBE64(moofBytes, verPos + 4);
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    cPos = (int)((ulong)cPos + cSize);
+                }
+            }
+            pos = (int)((ulong)pos + boxSize);
+        }
+        return false;
+    }
+
+    private static void CopyRange(FileStream src, FileStream dst, long offset, long length, byte[] buf) {
+        src.Seek(offset, SeekOrigin.Begin);
+        long rem = length;
+        while (rem > 0) {
+            int want = rem > buf.Length ? buf.Length : (int)rem;
+            int got = src.Read(buf, 0, want);
+            if (got <= 0) break;
+            dst.Write(buf, 0, got);
+            rem -= got;
+        }
+    }
+
+    private static int ReadExact(FileStream fs, byte[] buf, int count) {
+        int total = 0;
+        while (total < count) {
+            int n = fs.Read(buf, total, count - total);
+            if (n <= 0) break;
+            total += n;
+        }
+        return total;
+    }
+
+    public static string SortIfNeeded(string inputPath, string ext) {
+        string sortedPath = null;
+        FileStream fs = null;
+        FileStream outFs = null;
+        try {
+            fs = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536);
+            long fileLen = fs.Length;
+            if (fileLen < 64) return inputPath;
+
+            byte[] hdrBuf = new byte[16];
+            byte[] moofBuf = new byte[65536];
+            List<RangeItem> initRanges = new List<RangeItem>(4);
+            List<FragmentItem> fragments = new List<FragmentItem>(256);
+            HashSet<ulong> seenTfdt = new HashSet<ulong>();
+            bool hasFtyp = false;
+            bool hasMoov = false;
+            bool hasOutOfOrder = false;
+            bool hasDup = false;
+            bool hasPrevTfdt = false;
+            ulong prevTfdt = 0;
+            int seq = 0;
+            long pos = 0;
+
+            while (pos + 8 <= fileLen) {
+                fs.Seek(pos, SeekOrigin.Begin);
+                if (fs.Read(hdrBuf, 0, 8) < 8) break;
+                ulong boxSize = ReadBE32(hdrBuf, 0);
+                int hdrLen = 8;
+                if (boxSize == 1) {
+                    if (pos + 16 > fileLen) break;
+                    if (fs.Read(hdrBuf, 8, 8) < 8) break;
+                    boxSize = ReadBE64(hdrBuf, 8);
+                    hdrLen = 16;
+                } else if (boxSize == 0) {
+                    boxSize = (ulong)(fileLen - pos);
+                }
+                if (boxSize < (ulong)hdrLen || (ulong)pos + boxSize > (ulong)fileLen) break;
+                long boxLen64 = (long)boxSize;
+                bool isFtyp = IsBoxType(hdrBuf, 4, (byte)'f', (byte)'t', (byte)'y', (byte)'p');
+
+                if (pos == 0 && !isFtyp) return inputPath;
+                if (isFtyp) {
+                    if (!hasFtyp) {
+                        hasFtyp = true;
+                        initRanges.Add(new RangeItem(pos, boxLen64));
+                    }
+                    pos += boxLen64;
+                    continue;
+                }
+                if (IsBoxType(hdrBuf, 4, (byte)'m', (byte)'o', (byte)'o', (byte)'v')) {
+                    if (!hasMoov) {
+                        hasMoov = true;
+                        initRanges.Add(new RangeItem(pos, boxLen64));
+                    }
+                    pos += boxLen64;
+                    continue;
+                }
+                if (IsBoxType(hdrBuf, 4, (byte)'m', (byte)'o', (byte)'o', (byte)'f')) {
+                    if (boxLen64 > 8388608) return inputPath;
+                    int moofLen = (int)boxLen64;
+                    if (moofBuf.Length < moofLen) {
+                        int newCap = moofBuf.Length;
+                        while (newCap < moofLen) newCap = newCap * 2;
+                        if (newCap > 8388608) newCap = 8388608;
+                        moofBuf = new byte[newCap];
+                    }
+                    fs.Seek(pos, SeekOrigin.Begin);
+                    if (ReadExact(fs, moofBuf, moofLen) < moofLen) return inputPath;
+                    ulong tfdtVal;
+                    if (!TryGetMoofTfdt(moofBuf, moofLen, hdrLen, out tfdtVal)) return inputPath;
+
+                    long unitStart = pos;
+                    long unitEnd = pos + boxLen64;
+                    long mdatLen = 0;
+                    // 若 moof 后紧跟 mdat，合并为同一不可拆分分片单元
+                    if (unitEnd + 8 <= fileLen) {
+                        fs.Seek(unitEnd, SeekOrigin.Begin);
+                        if (fs.Read(hdrBuf, 0, 8) == 8) {
+                            ulong nextSize = ReadBE32(hdrBuf, 0);
+                            int nextHdr = 8;
+                            bool okNext = true;
+                            if (nextSize == 1) {
+                                if (unitEnd + 16 <= fileLen && fs.Read(hdrBuf, 8, 8) == 8) {
+                                    nextSize = ReadBE64(hdrBuf, 8);
+                                    nextHdr = 16;
+                                } else {
+                                    okNext = false;
+                                }
+                            } else if (nextSize == 0) {
+                                nextSize = (ulong)(fileLen - unitEnd);
+                            }
+                            if (okNext && nextSize >= (ulong)nextHdr && (ulong)unitEnd + nextSize <= (ulong)fileLen) {
+                                if (IsBoxType(hdrBuf, 4, (byte)'m', (byte)'d', (byte)'a', (byte)'t')) {
+                                    mdatLen = (long)nextSize;
+                                    unitEnd += mdatLen;
+                                }
+                            }
+                        }
+                    }
+
+                    if (hasPrevTfdt && tfdtVal < prevTfdt) hasOutOfOrder = true;
+                    hasPrevTfdt = true;
+                    prevTfdt = tfdtVal;
+                    if (!seenTfdt.Add(tfdtVal)) hasDup = true;
+
+                    FragmentItem item;
+                    item.Tfdt = tfdtVal;
+                    item.MdatLen = mdatLen;
+                    item.Seq = seq;
+                    item.Offset = unitStart;
+                    item.Length = unitEnd - unitStart;
+                    fragments.Add(item);
+                    seq++;
+                    pos = unitEnd;
+                    continue;
+                }
+
+                pos += boxLen64;
+            }
+
+            if (!hasFtyp || !hasMoov || fragments.Count < 2) return inputPath;
+            if (!hasOutOfOrder && !hasDup) return inputPath;
+
+            // 按 tfdt 升序排序；同 tfdt 时优先保留 mdat 字节数最大的完整片
+            fragments.Sort(delegate(FragmentItem a, FragmentItem b) {
+                int cmp = a.Tfdt.CompareTo(b.Tfdt);
+                if (cmp != 0) return cmp;
+                cmp = b.MdatLen.CompareTo(a.MdatLen);
+                if (cmp != 0) return cmp;
+                return a.Seq.CompareTo(b.Seq);
+            });
+
+            HashSet<ulong> outSeen = new HashSet<ulong>();
+            sortedPath = inputPath + ".sorted" + ext;
+            outFs = new FileStream(sortedPath, FileMode.Create, FileAccess.Write, FileShare.Read, 1048576);
+            byte[] copyBuf = new byte[1048576];
+            for (int i = 0; i < initRanges.Count; i++) {
+                CopyRange(fs, outFs, initRanges[i].Offset, initRanges[i].Length, copyBuf);
+            }
+            for (int i = 0; i < fragments.Count; i++) {
+                FragmentItem f = fragments[i];
+                if (outSeen.Add(f.Tfdt)) {
+                    CopyRange(fs, outFs, f.Offset, f.Length, copyBuf);
+                }
+            }
+            outFs.Flush();
+            outFs.Close();
+            outFs = null;
+            fs.Close();
+            fs = null;
+            return sortedPath;
+        } catch {
+            if (outFs != null) { try { outFs.Close(); } catch { } }
+            if (!string.IsNullOrEmpty(sortedPath)) {
+                try { if (File.Exists(sortedPath)) File.Delete(sortedPath); } catch { }
+            }
+            return inputPath;
+        } finally {
+            if (outFs != null) { try { outFs.Close(); } catch { } }
+            if (fs != null) { try { fs.Close(); } catch { } }
+        }
+    }
+}
+"@
+        }
+        return [MhFmp4Sorter]::SortIfNeeded($InputPath, $ext)
+    } catch {
+        return $InputPath
+    }
 }
 
 # 兜底：若直播产物为 AV1/VP9 或被 --hls-use-mpegts 封装为 bin_data 无视频轨，则无损切封装为 .mkv
@@ -811,242 +1100,6 @@ try {
             if ($hits) { return $hits[0].FullName }
             return ""
         }
-
-# 无损重排与去重 fMP4 分片（解决刷新续播/拖进度条导致 moof 乱序、ffmpeg 把前段帧挤扁的问题）
-function Read-BEUInt32 {
-    param([byte[]]$Buf, [int]$Offset)
-    return ([uint64]$Buf[$Offset] -shl 24) -bor ([uint64]$Buf[$Offset + 1] -shl 16) -bor ([uint64]$Buf[$Offset + 2] -shl 8) -bor ([uint64]$Buf[$Offset + 3])
-}
-
-function Read-BEUInt64 {
-    param([byte[]]$Buf, [int]$Offset)
-    $hi = Read-BEUInt32 -Buf $Buf -Offset $Offset
-    $lo = Read-BEUInt32 -Buf $Buf -Offset ($Offset + 4)
-    return ($hi -shl 32) -bor $lo
-}
-
-function Get-MoofTfdtValue {
-    param([byte[]]$MoofBytes, [int]$HeaderLen)
-    $len = $MoofBytes.Length
-    $pos = $HeaderLen
-    while ($pos + 8 -le $len) {
-        $boxSize = Read-BEUInt32 -Buf $MoofBytes -Offset $pos
-        $subHdr = 8
-        if ($boxSize -eq 1) {
-            if ($pos + 16 -gt $len) { break }
-            $boxSize = Read-BEUInt64 -Buf $MoofBytes -Offset ($pos + 8)
-            $subHdr = 16
-        } elseif ($boxSize -eq 0) {
-            $boxSize = [uint64]($len - $pos)
-        }
-        if ($boxSize -lt [uint64]$subHdr -or ([uint64]$pos + $boxSize) -gt [uint64]$len) { break }
-        $t = [System.Text.Encoding]::ASCII.GetString($MoofBytes, $pos + 4, 4)
-        if ($t -eq "traf") {
-            $tEnd = [int]([uint64]$pos + $boxSize)
-            $cPos = $pos + $subHdr
-            while ($cPos + 8 -le $tEnd) {
-                $cSize = Read-BEUInt32 -Buf $MoofBytes -Offset $cPos
-                $cHdr = 8
-                if ($cSize -eq 1) {
-                    if ($cPos + 16 -gt $tEnd) { break }
-                    $cSize = Read-BEUInt64 -Buf $MoofBytes -Offset ($cPos + 8)
-                    $cHdr = 16
-                } elseif ($cSize -eq 0) {
-                    $cSize = [uint64]($tEnd - $cPos)
-                }
-                if ($cSize -lt [uint64]$cHdr -or ([uint64]$cPos + $cSize) -gt [uint64]$tEnd) { break }
-                $ct = [System.Text.Encoding]::ASCII.GetString($MoofBytes, $cPos + 4, 4)
-                if ($ct -eq "tfdt") {
-                    $verPos = $cPos + $cHdr
-                    if ($verPos + 8 -le $tEnd) {
-                        $ver = $MoofBytes[$verPos]
-                        if ($ver -eq 0) {
-                            return Read-BEUInt32 -Buf $MoofBytes -Offset ($verPos + 4)
-                        } elseif ($ver -eq 1 -and ($verPos + 12 -le $tEnd)) {
-                            return Read-BEUInt64 -Buf $MoofBytes -Offset ($verPos + 4)
-                        }
-                    }
-                    return $null
-                }
-                $cPos = [int]([uint64]$cPos + $cSize)
-            }
-        }
-        $pos = [int]([uint64]$pos + $boxSize)
-    }
-    return $null
-}
-
-function Copy-StreamRange {
-    param([System.IO.FileStream]$Src, [System.IO.FileStream]$Dst, [int64]$Offset, [int64]$Length, [byte[]]$Buf)
-    [void]$Src.Seek($Offset, [System.IO.SeekOrigin]::Begin)
-    $rem = $Length
-    while ($rem -gt 0) {
-        $want = if ($rem -gt [int64]$Buf.Length) { $Buf.Length } else { [int]$rem }
-        $got = $Src.Read($Buf, 0, $want)
-        if ($got -le 0) { break }
-        $Dst.Write($Buf, 0, $got)
-        $rem -= $got
-    }
-}
-
-function Sort-Fmp4FragmentsByTfdt {
-    param([string]$InputPath)
-    if ([string]::IsNullOrWhiteSpace($InputPath) -or -not (Test-Path -LiteralPath $InputPath)) { return $InputPath }
-    $ext = ([System.IO.Path]::GetExtension($InputPath)).ToLower()
-    if ($ext -ne ".mp4" -and $ext -ne ".m4a") { return $InputPath }
-
-    $fs = $null
-    $outFs = $null
-    $sortedPath = ""
-    try {
-        $fs = New-Object System.IO.FileStream($InputPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-        $fileLen = $fs.Length
-        if ($fileLen -lt 64) { return $InputPath }
-
-        $hdrBuf = New-Object byte[] 16
-        $initRanges = New-Object System.Collections.ArrayList
-        $hasFtyp = $false
-        $hasMoov = $false
-        $fragments = New-Object System.Collections.ArrayList
-        $seenTfdt = New-Object 'System.Collections.Generic.HashSet[uint64]'
-        $hasOutOfOrder = $false
-        $hasDup = $false
-        $hasPrevTfdt = $false
-        $prevTfdt = [uint64]0
-        $seq = 0
-        $pos = [int64]0
-
-        while ($pos + 8 -le $fileLen) {
-            [void]$fs.Seek($pos, [System.IO.SeekOrigin]::Begin)
-            if ($fs.Read($hdrBuf, 0, 8) -lt 8) { break }
-            $boxSize = Read-BEUInt32 -Buf $hdrBuf -Offset 0
-            $hdrLen = 8
-            if ($boxSize -eq 1) {
-                if ($pos + 16 -gt $fileLen) { break }
-                if ($fs.Read($hdrBuf, 8, 8) -lt 8) { break }
-                $boxSize = Read-BEUInt64 -Buf $hdrBuf -Offset 8
-                $hdrLen = 16
-            } elseif ($boxSize -eq 0) {
-                $boxSize = [uint64]($fileLen - $pos)
-            }
-            if ($boxSize -lt [uint64]$hdrLen -or ([uint64]$pos + $boxSize) -gt [uint64]$fileLen) { break }
-            $boxLen64 = [int64]$boxSize
-            $typeStr = [System.Text.Encoding]::ASCII.GetString($hdrBuf, 4, 4)
-
-            if ($pos -eq 0 -and $typeStr -ne "ftyp") {
-                return $InputPath
-            }
-            if ($typeStr -eq "ftyp") {
-                if (-not $hasFtyp) {
-                    $hasFtyp = $true
-                    [void]$initRanges.Add(@($pos, $boxLen64))
-                }
-                $pos += $boxLen64
-                continue
-            }
-            if ($typeStr -eq "moov") {
-                if (-not $hasMoov) {
-                    $hasMoov = $true
-                    [void]$initRanges.Add(@($pos, $boxLen64))
-                }
-                $pos += $boxLen64
-                continue
-            }
-            if ($typeStr -eq "moof") {
-                if ($boxLen64 -gt 8388608) { return $InputPath }
-                $moofBytes = New-Object byte[] ([int]$boxLen64)
-                [void]$fs.Seek($pos, [System.IO.SeekOrigin]::Begin)
-                $readTot = 0
-                while ($readTot -lt $moofBytes.Length) {
-                    $n = $fs.Read($moofBytes, $readTot, $moofBytes.Length - $readTot)
-                    if ($n -le 0) { break }
-                    $readTot += $n
-                }
-                if ($readTot -lt $moofBytes.Length) { return $InputPath }
-                $tfdtVal = Get-MoofTfdtValue -MoofBytes $moofBytes -HeaderLen $hdrLen
-                if ($null -eq $tfdtVal) { return $InputPath }
-
-                $unitStart = $pos
-                $unitEnd = $pos + $boxLen64
-                $mdatLen = [int64]0
-                # 若 moof 后紧跟 mdat，合并为同一不可拆分分片单元
-                if ($unitEnd + 8 -le $fileLen) {
-                    [void]$fs.Seek($unitEnd, [System.IO.SeekOrigin]::Begin)
-                    if ($fs.Read($hdrBuf, 0, 8) -eq 8) {
-                        $nextSize = Read-BEUInt32 -Buf $hdrBuf -Offset 0
-                        $nextHdr = 8
-                        $okNext = $true
-                        if ($nextSize -eq 1) {
-                            if ($unitEnd + 16 -le $fileLen -and $fs.Read($hdrBuf, 8, 8) -eq 8) {
-                                $nextSize = Read-BEUInt64 -Buf $hdrBuf -Offset 8
-                                $nextHdr = 16
-                            } else {
-                                $okNext = $false
-                            }
-                        } elseif ($nextSize -eq 0) {
-                            $nextSize = [uint64]($fileLen - $unitEnd)
-                        }
-                        if ($okNext -and $nextSize -ge [uint64]$nextHdr -and ([uint64]$unitEnd + $nextSize) -le [uint64]$fileLen) {
-                            $nextType = [System.Text.Encoding]::ASCII.GetString($hdrBuf, 4, 4)
-                            if ($nextType -eq "mdat") {
-                                $mdatLen = [int64]$nextSize
-                                $unitEnd += $mdatLen
-                            }
-                        }
-                    }
-                }
-
-                $tfdtU = [uint64]$tfdtVal
-                if ($hasPrevTfdt -and $tfdtU -lt $prevTfdt) { $hasOutOfOrder = $true }
-                $hasPrevTfdt = $true
-                $prevTfdt = $tfdtU
-                if (-not $seenTfdt.Add($tfdtU)) { $hasDup = $true }
-
-                [void]$fragments.Add([pscustomobject]@{
-                    tfdt = $tfdtU
-                    mdatLen = $mdatLen
-                    seq = $seq
-                    offset = $unitStart
-                    length = ($unitEnd - $unitStart)
-                })
-                $seq++
-                $pos = $unitEnd
-                continue
-            }
-
-            $pos += $boxLen64
-        }
-
-        if (-not $hasFtyp -or -not $hasMoov -or $fragments.Count -lt 2) { return $InputPath }
-        if (-not $hasOutOfOrder -and -not $hasDup) { return $InputPath }
-
-        # 按 tfdt 升序排序；同 tfdt 时优先保留 mdat 字节数最大的完整片
-        $ordered = @($fragments | Sort-Object -Property @{ Expression = { $_.tfdt }; Ascending = $true }, @{ Expression = { $_.mdatLen }; Descending = $true }, @{ Expression = { $_.seq }; Ascending = $true })
-        $outSeen = New-Object 'System.Collections.Generic.HashSet[uint64]'
-        $sortedPath = $InputPath + ".sorted" + $ext
-        $outFs = New-Object System.IO.FileStream($sortedPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
-        $copyBuf = New-Object byte[] 65536
-        foreach ($ir in $initRanges) {
-            Copy-StreamRange -Src $fs -Dst $outFs -Offset ([int64]$ir[0]) -Length ([int64]$ir[1]) -Buf $copyBuf
-        }
-        foreach ($frag in $ordered) {
-            if ($outSeen.Add([uint64]$frag.tfdt)) {
-                Copy-StreamRange -Src $fs -Dst $outFs -Offset ([int64]$frag.offset) -Length ([int64]$frag.length) -Buf $copyBuf
-            }
-        }
-        $outFs.Flush()
-        $outFs.Close(); $outFs = $null
-        $fs.Close(); $fs = $null
-        return $sortedPath
-    } catch {
-        if ($null -ne $outFs) { try { $outFs.Close() } catch {} }
-        if (-not [string]::IsNullOrWhiteSpace($sortedPath)) { Remove-Item -LiteralPath $sortedPath -Force -ErrorAction SilentlyContinue }
-        return $InputPath
-    } finally {
-        if ($null -ne $outFs) { try { $outFs.Close() } catch {} }
-        if ($null -ne $fs) { try { $fs.Close() } catch {} }
-    }
-}
 
         # 若由 Win11 通知中心触发（存在 merge.req），最多等待 2.5s 让前端刷完内存尾块并写入 merge.ready
         $mergeReqPath = Join-Path $cacheDir "merge.req"
