@@ -1,7 +1,7 @@
 # MediaHunter（媒体猎手）通用媒体缓存捕捉设计方案
 
-> **状态**：已实施（2026-12-25，阶段一完成并迭代至 `v9.1.2`）
-> **基线版本**：前端 [MediaHunter.user.js](file:///d:/02软件/CodeMe/MediaHunter/MediaHunter.user.js) `v8.7.2` → 当前 **`v9.1.2`** ｜ 网关 [Server.ps1](file:///d:/02软件/CodeMe/MediaHunter/Server.ps1) `v2.2` → 当前 **`v2.6`** ｜ 协议助手 [StopTask.cs](file:///d:/02软件/CodeMe/MediaHunter/StopTask.cs) 新增 `cache_merge` ｜ 执行器 [Worker.ps1](file:///d:/02软件/CodeMe/MediaHunter/Worker.ps1) `v2.2` → 当前 **`v2.4`**
+> **状态**：已实施（2026-12-26，阶段一完成并迭代至 `v9.5.2`）
+> **基线版本**：前端 [MediaHunter.user.js](file:///d:/02软件/CodeMe/MediaHunter/MediaHunter.user.js) `v8.7.2` → 当前 **`v9.5.2`** ｜ 网关 [Server.ps1](file:///d:/02软件/CodeMe/MediaHunter/Server.ps1) `v2.2` → 当前 **`v2.10`** ｜ 协议助手 [StopTask.cs](file:///d:/02软件/CodeMe/MediaHunter/StopTask.cs) 新增 `cache_merge` ｜ 执行器 [Worker.ps1](file:///d:/02软件/CodeMe/MediaHunter/Worker.ps1) `v2.2` → 当前 **`v2.6`**
 > **参考对象**：[media-source-extract.user.js](file:///d:/02软件/CodeMe/MediaHunter/media-source-extract.user.js) (`v0.8.2`)、猫抓（`xifangczy/cat-catch`）缓存捕捉、`StreamRecorder`（fMP4 init + media segment 思路）
 >
 > **已确认决策（2026-12-23）**：
@@ -12,8 +12,8 @@
 
 > **补充演进决策（2026-12-25，`v9.0.0`）**：
 > - 因 Chromium `Deferred Media Loading` 会挂起未激活的后台新标签页，**取消 `GM_openInTab` 新开标签页方案**，回归**当前页刷新捕捉**（需同时观看由用户自行复制标签页 `1X` 观看；新页通过 `GM_*Value` 自动感知他页活跃状态防止重复捕捉）。
-> - 默认启用 **「极速」双引擎（连续缓冲区间贴尾推进 + `4X` 静音兜底）**，仅在包含 `currentTime` 的连续 `TimeRanges` 区间内推进并保留 `3s` 重叠；若 `tfdt` 检测到缺段自动降级回纯 `4X`；`v9.0.2` 移除底栏速率切换按钮并固定默认极速，同时新增最小化三重保活（捕捉态可见态拦截 + 无声 `AudioContext` + 防自动暂停）。
-> - 强化 `CACHE_STATE.closing` 锁与 `seekGuardStartConfirmed` 标记，分别杜绝手动保存后的幽灵 `0 B` 通知与高倍速起播超过 `3s` 后的反复归零。
+> - **默认 `极速` 与后台抗节流**：默认启用 **「极速」双引擎（连续缓冲区间贴尾推进 + `6X` 静音兜底）**，仅在包含 `currentTime` 的连续 `TimeRanges` 区间内推进并保留 `12s` 重叠；**移除前端边收边猜的 `tfdt` 假缺段误报与降速逻辑**，改由 `Worker.ps1 v2.6` 在有序合并成品上以 `ffprobe` 校验真实关键帧间隔（`> 15s` 才在完成通知中提示疑似缺段）；`v9.5.0` 新增 `Blob` Web Worker 定时器（含 CSP 自动回退 `setInterval`）驱动贴尾推进与刷盘，并挂载 `<video>` `timeupdate` 事件协同推进、扩充 `click`/`keydown` 唤醒 `30Hz`（`gain=0.0005`）保活 `AudioContext`。
+> - **`v9.2.2` / `Worker.ps1 v2.5` 根治抢跑乱序**：默认静音兜底倍速提升至 **`6X`**；并在 `Worker.ps1` `cache_mux` 合并前新增纯字节级 **`Sort-Fmp4FragmentsByTfdt`**（仅在检出 `tfdt` 倒退或重复时触发，零重编码），把 `[0~3s] → [384~390s] → [3~384s] → [390~849s]` 自动重排去重为严格有序的 `[0~849s]` 再交由 `ffmpeg` 无损合并。
 
 ---
 
@@ -84,11 +84,11 @@ flowchart LR
 - **清晰度/编码切换保护**：收到与当前 `initHash` 不同的新 `Init Segment` 时：
   - 若当前轨已捕获正文 `< 512KB`（典型起播秒切清晰度），通知后端 `X-Reset: 1` 重置该轨文件，直接以新 `initSegment` 开头；
   - 若已捕获较大正文，自动切出新子轨（如 `v_1`）避免把不同 SPS/PPS 或编码混拼花屏（传入 `msInstance` 而非 `sb`）。
-- **分批直传与释放**：每攒满 `2MB` 或每 `2s` 通过 `GM_xmlhttpRequest` 以二进制 `Blob` POST 至 `/cache/chunk`，成功后立即释放内存引用；若 `/cache/open` 连接失败，直接提示 **「请先启动本地服务」**；配合 `CACHE_STATE.closing` 锁杜绝保存后残留队列二次建会话。
+- **分批直传与统一落盘口径**：每攒满 `2MB` 或每 `1s` 通过 `GM_xmlhttpRequest` 以二进制 `Blob` POST 至 `/cache/chunk`，成功后立即释放内存引用；若 `/cache/open` 连接失败，直接提示 **「请先启动本地服务」**；配合 `CACHE_STATE.closing` 锁杜绝保存后残留队列二次建会话。`Server.ps1 v2.10` 以缓存目录真实轨道文件总字节数 `diskBytes` 作为唯一真值（根治 `X-Reset: 1` 累加漂移），通过 `/cache/chunk` 与 `POST /cache/poll` 返回并按 `1.5s` 节流同步系统通知；当前页右下角、复制页「他页 X」（弹窗开启时轮询 `/cache/poll`）与系统通知三处显示严格同源。当 Win11 通知栏触发「保存合并」时，`Server.ps1` 写入 `merge.req`，前端感知 `mergeRequested` 后立即刷完内存尾块并回写 `merge.ready`（`Worker.ps1 v2.6` 最多等待 `2.5s`，超时直接按最大轨兜底）。
 - **当前页刷新捕捉与极速双引擎**：
   - 点击「开始」将 `mh_cache_autostart` 与所选速率模式写入 `sessionStorage` 后刷新当前页，在 `document-start` 自动消费并开启捕捉；
-  - 启动期 `15s` 防续播守卫仅在 `seekGuardStartConfirmed=false` 时归零 `>3s` 进度（并拦截 `tfdt > 15s && lastSegSec < 10` 跳变脏片），确认从片头起播后放行高倍速与贴尾推进；
-  - `极速`（默认）在 `700ms` 轮询中严格查找包含 `currentTime` 的连续 `TimeRanges` 区间，领先缓冲 `>8s` 且冷却 `>=1100ms` 时推进至 `end - 3s` 并保留 `4X` 静音兜底；若 `tfdt` 检出缺段自动降级回纯 `4X` 并提示 `缺段→4X`；
+  - 起播后仅对主正片执行一次进度清零（`currentTime > 1` 时设为 `0`），绝不因“跳过片头”二次重置音视频轨道，留 `3s` 短缓冲后贴尾推进接管；捕捉中顶部显示轻提示浮条（提醒勿拖动进度条），暂停/保存/结束时自动暂停视频、恢复 `1X` 倍速与原静音状态；
+  - `极速`（默认）在 `700ms` 轮询中严格查找包含 `currentTime` 的连续 `TimeRanges` 区间，领先缓冲 `>18s` 且冷却 `>=1100ms` 时推进至 `end - 12s` 并保留 `6X` 静音兜底（兼容 `8s+` 超长分片与海外代理波动）；自动起播仅保留常见播放器精确 class 选择器（含 Shaka / Video.js / Plyr / DPlayer / ArtPlayer / XGPlayer / JWPlayer / B 站），`readyState===0` 时不抢先调 `v.play()` 防止同步置 `paused=false` 锁死守卫与覆盖层（仅在 `readyState>=1` 调 `v.play()` 并以 `!v.paused && v.readyState>=1` 判定真正起播）；全未命中且 `mediaBytes === 0` 时精准定位可见 `blob:` 且 `readyState===0` 的 `<video>` 中心覆盖层元素（兼容 SVG `<path>` 无 `.click()`，不传 `view` 避开 Proxy 报错，不受假播放态阻塞，仅真实命中后计入 `5` 次重试、`2s` 冷却、`20s` 窗口），在播放器 1~2 层父容器且排除自身 UI 与外链 `a[href]` 后派发冒泡 `click`（无覆盖层且已 `!paused` 时不重复点 `<video>`）；点击「开始」立即切为 `刷新中` 再触发重载，底栏按钮采用浅紫底紫字柔和配色，`Server.ps1 v2.8` 开始通知改为 `SuppressPopup = $true` 静默挂入 Win11 右侧通知中心（与点播/直播完全对齐，不再弹出右下角横幅，保留实时字节与「保存合并」按钮）；
   - `25s` 未检测到 MSE 时调用 `POST /notify` 弹出「下载失败」通知；`endOfStream` 后经 `900ms` 防抖自动合并；`StopTask.cs` 支持从 Win11 通知「保存合并」按钮直连 `POST /cache/finish`。
 - **极简底栏与跨页感知**：锁定面板高度 `327px`，底栏固定展示 `● 缓存捕捉` + 状态小字 + `开始`（`捕获中` → `暂停` / `继续`）+ `保存`；用户复制标签页时通过 `mh_global_cache_sessions` 显示 `他页 X.XMB` 并禁用重复启动。
 
@@ -102,7 +102,7 @@ flowchart LR
 
 ### 4.3 后台无损合并（`Worker.ps1` v2.3）
 - 新增 `mode = "cache_mux"`：读取 `runtime/cache/<cacheId>/meta.json` 与所选轨道文件：
-  - 双轨：`ffmpeg -y -v error -i <v> -i <a> -map 0:v:0 -map 1:a:0 -sn -dn -c copy -movflags +faststart <out.mp4>`，失败自动无损回退 `.mkv`；
+  - 双轨：`ffmpeg -y -v error -i <v> -i <a> -map 0:v:0 -map 1:a:0 -sn -dn -c copy -shortest -movflags +faststart <out.mp4>`（`-shortest` 裁掉中途保存多出的孤儿音/视轨尾巴），失败自动无损回退 `.mkv`（同样带 `-shortest`）；
   - 单轨（仅视频或仅音频）：`-c copy` 修正封装输出（视频 `.mp4`/`.mkv`，音频 `.m4a`/`.webm`/`.mkv`）；
   - `ffprobe` 校验通过后删除 `runtime/cache/<cacheId>/` 并弹出 Win11 系统通知 **「缓存已保存」**。
 

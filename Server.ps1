@@ -1,4 +1,4 @@
-﻿# Server.ps1 v2.6 纯净无跨域 + 任务状态管理 + 原生 StopTask.exe + 缓存流式写盘与通用 Win11 通知 + 跨页卡片快照透传
+﻿# Server.ps1 v2.10 纯净无跨域 + 任务状态管理 + 原生 StopTask.exe + 缓存流式写盘、统一真实落盘 diskBytes 口径与通知合并刷盘握手 + 跨页卡片快照透传
 # 兼容基线：Windows PowerShell 5.1 / UTF-8 with BOM
 
 $port = 23333
@@ -38,6 +38,42 @@ function Format-CacheSize {
     if ($Bytes -lt 1048576) { return ("{0:0.0}KB" -f ($Bytes / 1024.0)) }
     if ($Bytes -lt 1073741824) { return ("{0:0.0}MB" -f ($Bytes / 1048576.0)) }
     return ("{0:0.00}GB" -f ($Bytes / 1073741824.0))
+}
+
+# 统计缓存目录内轨道文件的真实落盘总字节数（唯一真值，避免内存计数与 X-Reset 漂移）
+function Get-CacheDirBytes {
+    param([string]$CacheDir)
+    if ([string]::IsNullOrWhiteSpace($CacheDir) -or -not (Test-Path -LiteralPath $CacheDir)) { return [long]0 }
+    $sum = [long]0
+    try {
+        $files = Get-ChildItem -LiteralPath $CacheDir -File -ErrorAction SilentlyContinue
+        foreach ($f in $files) {
+            $ext = $f.Extension.ToLower()
+            if ($ext -eq ".json" -or $ext -eq ".req" -or $ext -eq ".ready") { continue }
+            $sum += [long]$f.Length
+        }
+    } catch {}
+    return $sum
+}
+
+function Sync-CacheToastBytes {
+    param(
+        [string]$CacheId,
+        [long]$DiskBytes,
+        [switch]$Force
+    )
+    if (-not $script:CacheToastState.ContainsKey($CacheId)) {
+        $script:CacheToastState[$CacheId] = @{ bytes = [long]-1; seq = 0; lastAt = [datetime]::MinValue }
+    }
+    $ts = $script:CacheToastState[$CacheId]
+    $nowToast = Get-Date
+    if ($Force -or ($DiskBytes -ne [long]$ts.bytes -and ($nowToast - $ts.lastAt).TotalSeconds -ge 1.5)) {
+        $ts.bytes = $DiskBytes
+        $ts.lastAt = $nowToast
+        $ts.seq = [int]$ts.seq + 1
+        $sizeStr = Format-CacheSize -Bytes $DiskBytes
+        Update-CacheToastStatus -CacheId $CacheId -Status "已捕获 $sizeStr" -Seq $ts.seq
+    }
 }
 
 # 发送缓存捕捉 Win11 通知（带「保存合并」原生协议按钮，与 Worker.ps1 共用 Tag/Group 实现原地替换）
@@ -81,7 +117,8 @@ function Send-CacheToast {
         $toast.Data = $toastData
         $toast.Tag = $CacheId.Substring(0, [math]::Min($CacheId.Length, 64))
         $toast.Group = "MediaHunter"
-        $toast.SuppressPopup = $false
+        # 与点播/直播通知对齐：静默挂入 Win11 右侧通知中心（不弹右下角横幅），保留进度与「保存合并」按钮
+        $toast.SuppressPopup = $true
 
         $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($toastAppId)
         $notifier.Show($toast)
@@ -464,22 +501,17 @@ while ($listener.IsListening) {
                     continue
                 }
 
-                # 刷新目录时间戳，并节流原地更新 Win11 通知中的已捕获体积
+                # 刷新目录时间戳，按真实落盘总字节数更新 Win11 通知（一并根治 X-Reset: 1 只加不减）
                 try { (Get-Item -LiteralPath $targetCacheDir).LastWriteTime = Get-Date } catch {}
-                if (-not $script:CacheToastState.ContainsKey($cacheId)) {
-                    $script:CacheToastState[$cacheId] = @{ bytes = [long]0; seq = 0; lastAt = [datetime]::MinValue }
-                }
-                $ts = $script:CacheToastState[$cacheId]
-                $ts.bytes = [long]$ts.bytes + $totalWritten
-                $nowToast = Get-Date
-                if (($nowToast - $ts.lastAt).TotalSeconds -ge 2) {
-                    $ts.lastAt = $nowToast
-                    $ts.seq = [int]$ts.seq + 1
-                    $sizeStr = Format-CacheSize -Bytes ([long]$ts.bytes)
-                    Update-CacheToastStatus -CacheId $cacheId -Status "已捕获 $sizeStr" -Seq $ts.seq
+                $diskBytes = Get-CacheDirBytes -CacheDir $targetCacheDir
+                if ($resetFlag -eq "1") {
+                    Sync-CacheToastBytes -CacheId $cacheId -DiskBytes $diskBytes -Force
+                } else {
+                    Sync-CacheToastBytes -CacheId $cacheId -DiskBytes $diskBytes
                 }
 
-                $okChunk = (@{ status = "ok"; writtenBytes = $totalWritten } | ConvertTo-Json -Compress)
+                $mergeRequested = Test-Path -LiteralPath (Join-Path $targetCacheDir "merge.req")
+                $okChunk = (@{ status = "ok"; writtenBytes = $totalWritten; diskBytes = [long]$diskBytes; mergeRequested = [bool]$mergeRequested } | ConvertTo-Json -Compress)
                 Send-JsonResponse -Response $response -StatusCode 200 -JsonBody $okChunk
                 $response.Close()
                 continue
@@ -737,6 +769,23 @@ while ($listener.IsListening) {
 
                 $resJson = (@{ status = "ok"; cacheId = $cacheId } | ConvertTo-Json -Compress)
                 Send-JsonResponse -Response $response -StatusCode 200 -JsonBody $resJson
+            } elseif ($path -eq "/cache/poll") {
+                $pollObj = if (-not [string]::IsNullOrWhiteSpace($rawBody)) { $rawBody | ConvertFrom-Json } else { $null }
+                $cacheId = if ($null -ne $pollObj -and $null -ne $pollObj.cacheId) { ([string]$pollObj.cacheId).Trim() } else { "" }
+                if ($cacheId -notmatch $cacheIdPattern) {
+                    Send-JsonResponse -Response $response -StatusCode 400 -JsonBody '{"status":"error","message":"invalid cacheId"}'
+                    $response.Close()
+                    continue
+                }
+                $targetCacheDir = Join-Path $cacheRootDir $cacheId
+                $exists = Test-Path -LiteralPath $targetCacheDir
+                $mergeReq = if ($exists) { Test-Path -LiteralPath (Join-Path $targetCacheDir "merge.req") } else { $false }
+                $diskBytes = if ($exists) { Get-CacheDirBytes -CacheDir $targetCacheDir } else { [long]0 }
+                if ($exists -and -not $mergeReq) {
+                    Sync-CacheToastBytes -CacheId $cacheId -DiskBytes $diskBytes
+                }
+                $pollRes = (@{ status = "ok"; exists = [bool]$exists; diskBytes = [long]$diskBytes; mergeRequested = [bool]$mergeReq } | ConvertTo-Json -Compress)
+                Send-JsonResponse -Response $response -StatusCode 200 -JsonBody $pollRes
             } elseif ($path -eq "/cache/finish") {
                 if ([string]::IsNullOrWhiteSpace($rawBody)) {
                     Send-JsonResponse -Response $response -StatusCode 400 -JsonBody '{"status":"error","message":"empty body"}'
@@ -764,9 +813,24 @@ while ($listener.IsListening) {
                     continue
                 }
 
-                # 防重：若已由通知中心或网页提交合并任务，直接幂等返回成功
+                $videoTrackId = if ($null -ne $finReq.videoTrackId) { ([string]$finReq.videoTrackId).Trim() } else { "" }
+                $audioTrackId = if ($null -ne $finReq.audioTrackId) { ([string]$finReq.audioTrackId).Trim() } else { "" }
+                if (-not [string]::IsNullOrWhiteSpace($videoTrackId) -and $videoTrackId -notmatch $trackIdPattern) { $videoTrackId = "" }
+                if (-not [string]::IsNullOrWhiteSpace($audioTrackId) -and $audioTrackId -notmatch $trackIdPattern) { $audioTrackId = "" }
+                $isFromToast = ([string]::IsNullOrWhiteSpace($videoTrackId) -and [string]::IsNullOrWhiteSpace($audioTrackId))
+
+                # 防重：若已由通知中心或网页提交合并任务；若是前端收到 merge.req 刷完尾块后回调，则写入 merge.ready 放行 Worker
                 $taskJsonPath = Join-Path $taskDir "$cacheId.json"
                 if (Test-Path -LiteralPath $taskJsonPath) {
+                    if (-not $isFromToast -and (Test-Path -LiteralPath $targetCacheDir) -and (Test-Path -LiteralPath (Join-Path $targetCacheDir "merge.req"))) {
+                        $readyObj = [ordered]@{
+                            videoTrackId = $videoTrackId
+                            audioTrackId = $audioTrackId
+                            title = if (-not [string]::IsNullOrWhiteSpace($finReq.title)) { [string]$finReq.title } else { "" }
+                            ts = (Get-Date).ToString("o")
+                        }
+                        Write-AtomicJson -TargetPath (Join-Path $targetCacheDir "merge.ready") -Data $readyObj
+                    }
                     $okDup = (@{ status = "ok"; taskId = $cacheId; action = "merge"; duplicate = $true } | ConvertTo-Json -Compress)
                     Send-JsonResponse -Response $response -StatusCode 200 -JsonBody $okDup
                     $response.Close()
@@ -779,21 +843,10 @@ while ($listener.IsListening) {
                     continue
                 }
 
-                $videoTrackId = if ($null -ne $finReq.videoTrackId) { ([string]$finReq.videoTrackId).Trim() } else { "" }
-                $audioTrackId = if ($null -ne $finReq.audioTrackId) { ([string]$finReq.audioTrackId).Trim() } else { "" }
-                if (-not [string]::IsNullOrWhiteSpace($videoTrackId) -and $videoTrackId -notmatch $trackIdPattern) { $videoTrackId = "" }
-                if (-not [string]::IsNullOrWhiteSpace($audioTrackId) -and $audioTrackId -notmatch $trackIdPattern) { $audioTrackId = "" }
-
-                # 若由 Win11 通知中心直接触发（未传轨道 ID），自动选取目录内体积最大的 v_* 与 a_* 轨道
-                if ([string]::IsNullOrWhiteSpace($videoTrackId) -and [string]::IsNullOrWhiteSpace($audioTrackId)) {
-                    $allTrackFiles = Get-ChildItem -LiteralPath $targetCacheDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }
-                    $bestV = $allTrackFiles | Where-Object { $_.BaseName -match '^v_\d{1,3}$' } | Sort-Object Length -Descending | Select-Object -First 1
-                    $bestA = $allTrackFiles | Where-Object { $_.BaseName -match '^a_\d{1,3}$' } | Sort-Object Length -Descending | Select-Object -First 1
-                    if ($null -ne $bestV) { $videoTrackId = $bestV.BaseName }
-                    if ($null -ne $bestA) { $audioTrackId = $bestA.BaseName }
-                }
-
-                if ([string]::IsNullOrWhiteSpace($videoTrackId) -and [string]::IsNullOrWhiteSpace($audioTrackId)) {
+                if ($isFromToast) {
+                    # 通知中心触发时先落盘 merge.req，保留轨道 ID 为空交由 Worker 最多等待 2.5s 让前端刷完尾块后再选轨
+                    Write-AtomicJson -TargetPath (Join-Path $targetCacheDir "merge.req") -Data ([ordered]@{ requestedAt = (Get-Date).ToString("o") })
+                } elseif ([string]::IsNullOrWhiteSpace($videoTrackId) -and [string]::IsNullOrWhiteSpace($audioTrackId)) {
                     Send-JsonResponse -Response $response -StatusCode 400 -JsonBody '{"status":"error","message":"no track selected"}'
                     $response.Close()
                     continue

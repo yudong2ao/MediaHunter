@@ -1,5 +1,5 @@
 ﻿# Worker.ps1
-# Version: 2.4 Win11 通知中心停止按钮 + AV1/VP9 自动切 MKV + 双轨无损合并 + MSE 缓存合并 + 跨页卡片快照透传
+# Version: 2.6 Win11 通知中心停止按钮 + AV1/VP9 自动切 MKV + 双轨无损合并 + MSE 缓存 -shortest 尾端对齐、真实关键帧缺段检测与通知合并等待刷盘
 # 兼容基线：Windows PowerShell 5.1 / UTF-8 with BOM
 
 function Decode-B64String($b64) {
@@ -812,8 +812,279 @@ try {
             return ""
         }
 
+# 无损重排与去重 fMP4 分片（解决刷新续播/拖进度条导致 moof 乱序、ffmpeg 把前段帧挤扁的问题）
+function Read-BEUInt32 {
+    param([byte[]]$Buf, [int]$Offset)
+    return ([uint64]$Buf[$Offset] -shl 24) -bor ([uint64]$Buf[$Offset + 1] -shl 16) -bor ([uint64]$Buf[$Offset + 2] -shl 8) -bor ([uint64]$Buf[$Offset + 3])
+}
+
+function Read-BEUInt64 {
+    param([byte[]]$Buf, [int]$Offset)
+    $hi = Read-BEUInt32 -Buf $Buf -Offset $Offset
+    $lo = Read-BEUInt32 -Buf $Buf -Offset ($Offset + 4)
+    return ($hi -shl 32) -bor $lo
+}
+
+function Get-MoofTfdtValue {
+    param([byte[]]$MoofBytes, [int]$HeaderLen)
+    $len = $MoofBytes.Length
+    $pos = $HeaderLen
+    while ($pos + 8 -le $len) {
+        $boxSize = Read-BEUInt32 -Buf $MoofBytes -Offset $pos
+        $subHdr = 8
+        if ($boxSize -eq 1) {
+            if ($pos + 16 -gt $len) { break }
+            $boxSize = Read-BEUInt64 -Buf $MoofBytes -Offset ($pos + 8)
+            $subHdr = 16
+        } elseif ($boxSize -eq 0) {
+            $boxSize = [uint64]($len - $pos)
+        }
+        if ($boxSize -lt [uint64]$subHdr -or ([uint64]$pos + $boxSize) -gt [uint64]$len) { break }
+        $t = [System.Text.Encoding]::ASCII.GetString($MoofBytes, $pos + 4, 4)
+        if ($t -eq "traf") {
+            $tEnd = [int]([uint64]$pos + $boxSize)
+            $cPos = $pos + $subHdr
+            while ($cPos + 8 -le $tEnd) {
+                $cSize = Read-BEUInt32 -Buf $MoofBytes -Offset $cPos
+                $cHdr = 8
+                if ($cSize -eq 1) {
+                    if ($cPos + 16 -gt $tEnd) { break }
+                    $cSize = Read-BEUInt64 -Buf $MoofBytes -Offset ($cPos + 8)
+                    $cHdr = 16
+                } elseif ($cSize -eq 0) {
+                    $cSize = [uint64]($tEnd - $cPos)
+                }
+                if ($cSize -lt [uint64]$cHdr -or ([uint64]$cPos + $cSize) -gt [uint64]$tEnd) { break }
+                $ct = [System.Text.Encoding]::ASCII.GetString($MoofBytes, $cPos + 4, 4)
+                if ($ct -eq "tfdt") {
+                    $verPos = $cPos + $cHdr
+                    if ($verPos + 8 -le $tEnd) {
+                        $ver = $MoofBytes[$verPos]
+                        if ($ver -eq 0) {
+                            return Read-BEUInt32 -Buf $MoofBytes -Offset ($verPos + 4)
+                        } elseif ($ver -eq 1 -and ($verPos + 12 -le $tEnd)) {
+                            return Read-BEUInt64 -Buf $MoofBytes -Offset ($verPos + 4)
+                        }
+                    }
+                    return $null
+                }
+                $cPos = [int]([uint64]$cPos + $cSize)
+            }
+        }
+        $pos = [int]([uint64]$pos + $boxSize)
+    }
+    return $null
+}
+
+function Copy-StreamRange {
+    param([System.IO.FileStream]$Src, [System.IO.FileStream]$Dst, [int64]$Offset, [int64]$Length, [byte[]]$Buf)
+    [void]$Src.Seek($Offset, [System.IO.SeekOrigin]::Begin)
+    $rem = $Length
+    while ($rem -gt 0) {
+        $want = if ($rem -gt [int64]$Buf.Length) { $Buf.Length } else { [int]$rem }
+        $got = $Src.Read($Buf, 0, $want)
+        if ($got -le 0) { break }
+        $Dst.Write($Buf, 0, $got)
+        $rem -= $got
+    }
+}
+
+function Sort-Fmp4FragmentsByTfdt {
+    param([string]$InputPath)
+    if ([string]::IsNullOrWhiteSpace($InputPath) -or -not (Test-Path -LiteralPath $InputPath)) { return $InputPath }
+    $ext = ([System.IO.Path]::GetExtension($InputPath)).ToLower()
+    if ($ext -ne ".mp4" -and $ext -ne ".m4a") { return $InputPath }
+
+    $fs = $null
+    $outFs = $null
+    $sortedPath = ""
+    try {
+        $fs = New-Object System.IO.FileStream($InputPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        $fileLen = $fs.Length
+        if ($fileLen -lt 64) { return $InputPath }
+
+        $hdrBuf = New-Object byte[] 16
+        $initRanges = New-Object System.Collections.ArrayList
+        $hasFtyp = $false
+        $hasMoov = $false
+        $fragments = New-Object System.Collections.ArrayList
+        $seenTfdt = New-Object 'System.Collections.Generic.HashSet[uint64]'
+        $hasOutOfOrder = $false
+        $hasDup = $false
+        $hasPrevTfdt = $false
+        $prevTfdt = [uint64]0
+        $seq = 0
+        $pos = [int64]0
+
+        while ($pos + 8 -le $fileLen) {
+            [void]$fs.Seek($pos, [System.IO.SeekOrigin]::Begin)
+            if ($fs.Read($hdrBuf, 0, 8) -lt 8) { break }
+            $boxSize = Read-BEUInt32 -Buf $hdrBuf -Offset 0
+            $hdrLen = 8
+            if ($boxSize -eq 1) {
+                if ($pos + 16 -gt $fileLen) { break }
+                if ($fs.Read($hdrBuf, 8, 8) -lt 8) { break }
+                $boxSize = Read-BEUInt64 -Buf $hdrBuf -Offset 8
+                $hdrLen = 16
+            } elseif ($boxSize -eq 0) {
+                $boxSize = [uint64]($fileLen - $pos)
+            }
+            if ($boxSize -lt [uint64]$hdrLen -or ([uint64]$pos + $boxSize) -gt [uint64]$fileLen) { break }
+            $boxLen64 = [int64]$boxSize
+            $typeStr = [System.Text.Encoding]::ASCII.GetString($hdrBuf, 4, 4)
+
+            if ($pos -eq 0 -and $typeStr -ne "ftyp") {
+                return $InputPath
+            }
+            if ($typeStr -eq "ftyp") {
+                if (-not $hasFtyp) {
+                    $hasFtyp = $true
+                    [void]$initRanges.Add(@($pos, $boxLen64))
+                }
+                $pos += $boxLen64
+                continue
+            }
+            if ($typeStr -eq "moov") {
+                if (-not $hasMoov) {
+                    $hasMoov = $true
+                    [void]$initRanges.Add(@($pos, $boxLen64))
+                }
+                $pos += $boxLen64
+                continue
+            }
+            if ($typeStr -eq "moof") {
+                if ($boxLen64 -gt 8388608) { return $InputPath }
+                $moofBytes = New-Object byte[] ([int]$boxLen64)
+                [void]$fs.Seek($pos, [System.IO.SeekOrigin]::Begin)
+                $readTot = 0
+                while ($readTot -lt $moofBytes.Length) {
+                    $n = $fs.Read($moofBytes, $readTot, $moofBytes.Length - $readTot)
+                    if ($n -le 0) { break }
+                    $readTot += $n
+                }
+                if ($readTot -lt $moofBytes.Length) { return $InputPath }
+                $tfdtVal = Get-MoofTfdtValue -MoofBytes $moofBytes -HeaderLen $hdrLen
+                if ($null -eq $tfdtVal) { return $InputPath }
+
+                $unitStart = $pos
+                $unitEnd = $pos + $boxLen64
+                $mdatLen = [int64]0
+                # 若 moof 后紧跟 mdat，合并为同一不可拆分分片单元
+                if ($unitEnd + 8 -le $fileLen) {
+                    [void]$fs.Seek($unitEnd, [System.IO.SeekOrigin]::Begin)
+                    if ($fs.Read($hdrBuf, 0, 8) -eq 8) {
+                        $nextSize = Read-BEUInt32 -Buf $hdrBuf -Offset 0
+                        $nextHdr = 8
+                        $okNext = $true
+                        if ($nextSize -eq 1) {
+                            if ($unitEnd + 16 -le $fileLen -and $fs.Read($hdrBuf, 8, 8) -eq 8) {
+                                $nextSize = Read-BEUInt64 -Buf $hdrBuf -Offset 8
+                                $nextHdr = 16
+                            } else {
+                                $okNext = $false
+                            }
+                        } elseif ($nextSize -eq 0) {
+                            $nextSize = [uint64]($fileLen - $unitEnd)
+                        }
+                        if ($okNext -and $nextSize -ge [uint64]$nextHdr -and ([uint64]$unitEnd + $nextSize) -le [uint64]$fileLen) {
+                            $nextType = [System.Text.Encoding]::ASCII.GetString($hdrBuf, 4, 4)
+                            if ($nextType -eq "mdat") {
+                                $mdatLen = [int64]$nextSize
+                                $unitEnd += $mdatLen
+                            }
+                        }
+                    }
+                }
+
+                $tfdtU = [uint64]$tfdtVal
+                if ($hasPrevTfdt -and $tfdtU -lt $prevTfdt) { $hasOutOfOrder = $true }
+                $hasPrevTfdt = $true
+                $prevTfdt = $tfdtU
+                if (-not $seenTfdt.Add($tfdtU)) { $hasDup = $true }
+
+                [void]$fragments.Add([pscustomobject]@{
+                    tfdt = $tfdtU
+                    mdatLen = $mdatLen
+                    seq = $seq
+                    offset = $unitStart
+                    length = ($unitEnd - $unitStart)
+                })
+                $seq++
+                $pos = $unitEnd
+                continue
+            }
+
+            $pos += $boxLen64
+        }
+
+        if (-not $hasFtyp -or -not $hasMoov -or $fragments.Count -lt 2) { return $InputPath }
+        if (-not $hasOutOfOrder -and -not $hasDup) { return $InputPath }
+
+        # 按 tfdt 升序排序；同 tfdt 时优先保留 mdat 字节数最大的完整片
+        $ordered = @($fragments | Sort-Object -Property @{ Expression = { $_.tfdt }; Ascending = $true }, @{ Expression = { $_.mdatLen }; Descending = $true }, @{ Expression = { $_.seq }; Ascending = $true })
+        $outSeen = New-Object 'System.Collections.Generic.HashSet[uint64]'
+        $sortedPath = $InputPath + ".sorted" + $ext
+        $outFs = New-Object System.IO.FileStream($sortedPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+        $copyBuf = New-Object byte[] 65536
+        foreach ($ir in $initRanges) {
+            Copy-StreamRange -Src $fs -Dst $outFs -Offset ([int64]$ir[0]) -Length ([int64]$ir[1]) -Buf $copyBuf
+        }
+        foreach ($frag in $ordered) {
+            if ($outSeen.Add([uint64]$frag.tfdt)) {
+                Copy-StreamRange -Src $fs -Dst $outFs -Offset ([int64]$frag.offset) -Length ([int64]$frag.length) -Buf $copyBuf
+            }
+        }
+        $outFs.Flush()
+        $outFs.Close(); $outFs = $null
+        $fs.Close(); $fs = $null
+        return $sortedPath
+    } catch {
+        if ($null -ne $outFs) { try { $outFs.Close() } catch {} }
+        if (-not [string]::IsNullOrWhiteSpace($sortedPath)) { Remove-Item -LiteralPath $sortedPath -Force -ErrorAction SilentlyContinue }
+        return $InputPath
+    } finally {
+        if ($null -ne $outFs) { try { $outFs.Close() } catch {} }
+        if ($null -ne $fs) { try { $fs.Close() } catch {} }
+    }
+}
+
+        # 若由 Win11 通知中心触发（存在 merge.req），最多等待 2.5s 让前端刷完内存尾块并写入 merge.ready
+        $mergeReqPath = Join-Path $cacheDir "merge.req"
+        $mergeReadyPath = Join-Path $cacheDir "merge.ready"
+        if (Test-Path -LiteralPath $mergeReqPath) {
+            for ($w = 0; $w -lt 25; $w++) {
+                if (Test-Path -LiteralPath $mergeReadyPath) {
+                    try {
+                        $readyInfo = [System.IO.File]::ReadAllText($mergeReadyPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+                        if ($null -ne $readyInfo) {
+                            if (-not [string]::IsNullOrWhiteSpace($readyInfo.videoTrackId) -and ([string]$readyInfo.videoTrackId).Trim() -match $trackIdPattern) {
+                                $vId = ([string]$readyInfo.videoTrackId).Trim()
+                            }
+                            if (-not [string]::IsNullOrWhiteSpace($readyInfo.audioTrackId) -and ([string]$readyInfo.audioTrackId).Trim() -match $trackIdPattern) {
+                                $aId = ([string]$readyInfo.audioTrackId).Trim()
+                            }
+                            if (-not [string]::IsNullOrWhiteSpace($readyInfo.title)) {
+                                $displayTitle = [string]$readyInfo.title
+                            }
+                        }
+                    } catch {}
+                    break
+                }
+                Start-Sleep -Milliseconds 100
+            }
+            if ([string]::IsNullOrWhiteSpace($vId) -and [string]::IsNullOrWhiteSpace($aId)) {
+                $allFiles = Get-ChildItem -LiteralPath $cacheDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 -and $_.Extension -ne ".json" -and $_.Extension -ne ".req" -and $_.Extension -ne ".ready" }
+                $bestV = $allFiles | Where-Object { $_.BaseName -match '^v_\d{1,3}$' } | Sort-Object Length -Descending | Select-Object -First 1
+                $bestA = $allFiles | Where-Object { $_.BaseName -match '^a_\d{1,3}$' } | Sort-Object Length -Descending | Select-Object -First 1
+                if ($null -ne $bestV) { $vId = $bestV.BaseName }
+                if ($null -ne $bestA) { $aId = $bestA.BaseName }
+            }
+        }
+
         $vPath = & $findTrackFile $vId
         $aPath = & $findTrackFile $aId
+        if (-not [string]::IsNullOrWhiteSpace($vPath)) { $vPath = Sort-Fmp4FragmentsByTfdt -InputPath $vPath }
+        if (-not [string]::IsNullOrWhiteSpace($aPath)) { $aPath = Sort-Fmp4FragmentsByTfdt -InputPath $aPath }
         $targetHome = if (-not [string]::IsNullOrWhiteSpace($confPaths.homeDir)) { $confPaths.homeDir } else { Join-Path $PSScriptRoot "downloads" }
         if (-not (Test-Path -LiteralPath $targetHome)) {
             New-Item -ItemType Directory -Path $targetHome -Force -ErrorAction SilentlyContinue | Out-Null
@@ -830,13 +1101,14 @@ try {
         try {
             if (-not [string]::IsNullOrWhiteSpace($vPath) -and -not [string]::IsNullOrWhiteSpace($aPath)) {
                 $candMp4 = Get-UniqueTargetPath -PathCandidate (Join-Path $targetHome "${safeBase}_${stamp}.mp4")
-                $e1 = & $ffmpegExe -y -v error -i $vPath -i $aPath -map 0:v:0 -map 1:a:0 -sn -dn -c copy -movflags +faststart $candMp4 2>&1
+                # 使用 -shortest 裁剪双轨独立缓冲导致的多余尾段（消除画面定格声音继续播放）
+                $e1 = & $ffmpegExe -y -v error -i $vPath -i $aPath -map 0:v:0 -map 1:a:0 -sn -dn -c copy -shortest -movflags +faststart $candMp4 2>&1
                 if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $candMp4) -and (Get-Item -LiteralPath $candMp4).Length -gt 0) {
                     $muxOut = $candMp4
                 } else {
                     Remove-Item -LiteralPath $candMp4 -Force -ErrorAction SilentlyContinue
                     $candMkv = Get-UniqueTargetPath -PathCandidate (Join-Path $targetHome "${safeBase}_${stamp}.mkv")
-                    $e2 = & $ffmpegExe -y -v error -i $vPath -i $aPath -map 0:v:0 -map 1:a:0 -sn -dn -c copy $candMkv 2>&1
+                    $e2 = & $ffmpegExe -y -v error -i $vPath -i $aPath -map 0:v:0 -map 1:a:0 -sn -dn -c copy -shortest $candMkv 2>&1
                     if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $candMkv) -and (Get-Item -LiteralPath $candMkv).Length -gt 0) {
                         $muxOut = $candMkv
                     } else {
@@ -903,9 +1175,32 @@ try {
         }
 
         if (-not [string]::IsNullOrWhiteSpace($muxOut)) {
+            # 基于有序成品真实关键帧间隔判断是否存在真缺段（>15s），避免前端乱序与长 GOP 误报
+            $maxGopGapSec = 0.0
+            if (-not [string]::IsNullOrWhiteSpace($vPath)) {
+                try {
+                    $prevPts = -1.0
+                    $kfLines = & $ffprobeExe -v error -select_streams v:0 -skip_frame nokey -show_entries frame=pts_time -of csv=p=0 $muxOut 2>$null
+                    foreach ($line in $kfLines) {
+                        $t = 0.0
+                        if ([double]::TryParse(([string]$line).Trim(), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$t)) {
+                            if ($prevPts -ge 0.0) {
+                                $gap = $t - $prevPts
+                                if ($gap -gt $maxGopGapSec) { $maxGopGapSec = $gap }
+                            }
+                            $prevPts = $t
+                        }
+                    }
+                } catch {}
+            }
+            $doneTitle = if ($maxGopGapSec -gt 15.0) {
+                "缓存已保存（疑似缺段，最大间隔 $([math]::Round($maxGopGapSec, 1))s）"
+            } else {
+                "缓存已保存"
+            }
             Remove-Item -LiteralPath $cacheDir -Recurse -Force -ErrorAction SilentlyContinue
             & $writeCacheState "completed" $muxOut
-            try { Send-NativeToast -Id $taskId -Texts @("缓存已保存", $displayTitle) -Icon $iconPath -ExpireHours 6 } catch {}
+            try { Send-NativeToast -Id $taskId -Texts @($doneTitle, $displayTitle) -Icon $iconPath -ExpireHours 6 } catch {}
         } else {
             $logDir = Join-Path $PSScriptRoot "logs"
             if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force -ErrorAction SilentlyContinue | Out-Null }

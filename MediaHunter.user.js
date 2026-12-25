@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         MediaHunter 媒体猎手 (V9.1.2 极速缓存捕捉与跨页任务回填)
+// @name         MediaHunter 媒体猎手 (V9.5.2 捕捉态纯粹展示数据量)
 // @namespace    http://tampermonkey.net/
-// @version      9.1.2
-// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V9.1.2] 通用 MSE 缓存捕捉（当前页刷新 + 极速贴尾推进 + 最小化三重保活 + closing 锁 + 跨页感知）；标题栏右侧 1px 竖分割线进度区；keyed DOM 复用防点击吞键；同页面任务按 pageKey 即时回填置顶与原地转正（含 SPA 竞态三重校验与 bfcache 恢复）；移除置顶区底部分割线并统一卡片间距为 8px。
+// @version      9.5.2
+// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V9.5.2] 移除捕捉期会永久遮挡实时落盘数据量的「已从头捕捉」与「清晰度已分轨」提示赋值（保留底层静默归零与自动分轨防花屏逻辑），仅保留捕捉前「待点播」、错误提示与合并终态提示。
 // @author       yudong2ao & Gemini
 // @match        *://*/*
 // @grant        GM_setClipboard
@@ -166,6 +166,126 @@
         targetSet.add(url);
     }
 
+    // ==================== 顶部抢占式 MSE Hook（防止缓存快刷新时漏掉 addSourceBuffer） ====================
+    const HOOKED_MS_WINDOWS = new WeakSet();
+    const TRACKED_SOURCE_BUFFERS = new WeakMap();
+    const EARLY_MSE_QUEUE = [];
+    let EARLY_MSE_HANDLER = null;
+    const EARLY_IS_AUTOSTART = (() => {
+        try { return window === window.top && window.sessionStorage.getItem('mh_cache_autostart') === '1'; }
+        catch (e) { return false; }
+    })();
+
+    function markMethodNative(fn, name) {
+        try {
+            Object.defineProperty(fn, 'toString', {
+                value: exportToPage(function () { return `function ${name}() { [native code] }`; }),
+                configurable: true
+            });
+        } catch (e) { }
+        return fn;
+    }
+
+    function earlyCloneBytes(input) {
+        try {
+            if (!input) return null;
+            if (input instanceof ArrayBuffer) return new Uint8Array(input.slice(0));
+            if (ArrayBuffer.isView(input)) {
+                const view = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+                const copy = new Uint8Array(view.byteLength);
+                copy.set(view);
+                return copy;
+            }
+        } catch (e) { }
+        return null;
+    }
+
+    function isLikelyInitBytes(input) {
+        try {
+            let view = null;
+            if (input instanceof ArrayBuffer) view = new Uint8Array(input, 0, Math.min(8, input.byteLength));
+            else if (ArrayBuffer.isView(input)) view = new Uint8Array(input.buffer, input.byteOffset, Math.min(8, input.byteLength));
+            if (!view || view.byteLength < 4) return false;
+            if (view[0] === 0x1A && view[1] === 0x45 && view[2] === 0xDF && view[3] === 0xA3) return true;
+            if (view.byteLength >= 8) {
+                const b4 = view[4], b5 = view[5], b6 = view[6], b7 = view[7];
+                if ((b4 === 0x66 && b5 === 0x74 && b6 === 0x79 && b7 === 0x70) ||
+                    (b4 === 0x6D && b5 === 0x6F && b6 === 0x6F && b7 === 0x76)) return true;
+            }
+        } catch (e) { }
+        return false;
+    }
+
+    function hookMsWindow(targetWin) {
+        if (!targetWin || HOOKED_MS_WINDOWS.has(targetWin)) return;
+        HOOKED_MS_WINDOWS.add(targetWin);
+
+        const msCtors = [];
+        try { if (typeof targetWin.MediaSource === 'function') msCtors.push(targetWin.MediaSource); } catch (e) { }
+        try { if (typeof targetWin.ManagedMediaSource === 'function') msCtors.push(targetWin.ManagedMediaSource); } catch (e) { }
+
+        msCtors.forEach(ctor => {
+            try {
+                const proto = ctor && ctor.prototype;
+                if (!proto || typeof proto.addSourceBuffer !== 'function') return;
+                const origAdd = proto.addSourceBuffer;
+                const origEos = proto.endOfStream;
+
+                proto.addSourceBuffer = exportToPage(markMethodNative(function (mime) {
+                    const msInstance = this;
+                    const sb = origAdd.apply(this, arguments);
+                    try {
+                        if (EARLY_MSE_HANDLER) {
+                            EARLY_MSE_HANDLER.onAddSourceBuffer(msInstance, sb, mime);
+                        } else if (EARLY_MSE_QUEUE.length < 64) {
+                            EARLY_MSE_QUEUE.push({ type: 'add', ms: msInstance, sb, mime: String(mime || '') });
+                        }
+                    } catch (e) { }
+                    return sb;
+                }, 'addSourceBuffer'));
+
+                if (typeof origEos === 'function') {
+                    proto.endOfStream = exportToPage(markMethodNative(function () {
+                        try {
+                            if (EARLY_MSE_HANDLER) {
+                                EARLY_MSE_HANDLER.onEndOfStream(this);
+                            } else if (EARLY_MSE_QUEUE.length < 64) {
+                                EARLY_MSE_QUEUE.push({ type: 'eos', ms: this });
+                            }
+                        } catch (e) { }
+                        return origEos.apply(this, arguments);
+                    }, 'endOfStream'));
+                }
+            } catch (e) { }
+        });
+
+        // 原型级兜底 Hook SourceBuffer.prototype.appendBuffer：即便错过 addSourceBuffer 仍可捕获并建轨
+        try {
+            const sbProto = targetWin.SourceBuffer && targetWin.SourceBuffer.prototype;
+            if (sbProto && typeof sbProto.appendBuffer === 'function') {
+                const origSbAppend = sbProto.appendBuffer;
+                sbProto.appendBuffer = exportToPage(markMethodNative(function (data) {
+                    try {
+                        if (EARLY_MSE_HANDLER) {
+                            EARLY_MSE_HANDLER.onAppendBuffer(this, data);
+                        } else if ((EARLY_IS_AUTOSTART || isLikelyInitBytes(data)) && EARLY_MSE_QUEUE.length < 128) {
+                            const copy = earlyCloneBytes(data);
+                            if (copy && copy.byteLength > 0) {
+                                EARLY_MSE_QUEUE.push({ type: 'append', sb: this, data: copy });
+                            }
+                        }
+                    } catch (e) { }
+                    return origSbAppend.apply(this, arguments);
+                }, 'appendBuffer'));
+            }
+        } catch (e) { }
+    }
+
+    if (window === window.top) {
+        hookMsWindow(PAGE_WIN);
+    }
+    // ==================== 顶部抢占式 MSE Hook 结束 ====================
+
     const INTERCEPTED_TEXTS = new Map();
     // 纯净内容透视方案：用于标记内容实为 M3U8/MPD/FLV 但被伪装的原始 URL
     const FORCE_M3U8_URLS = new Set();
@@ -268,8 +388,8 @@
         .mh-cache-bar-btns { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
         .mh-cache-btn { flex: 0 0 auto; min-width: 40px; height: 22px !important; border: none !important; border-radius: 4px !important; font-size: 11px !important; font-weight: 500 !important; font-family: inherit !important; cursor: pointer !important; background: #e9ecef !important; color: #343a40 !important; padding: 0 7px !important; line-height: 1 !important; white-space: nowrap !important; }
         .mh-cache-btn:hover { background: #dee2e6 !important; }
-        .mh-cache-btn.primary { background: rgba(45, 33, 183, 0.88) !important; color: #fff !important; }
-        .mh-cache-btn.primary:hover { filter: brightness(1.15) !important; }
+        .mh-cache-btn.primary { background: rgba(45, 33, 183, 0.10) !important; color: rgba(45, 33, 183, 0.88) !important; }
+        .mh-cache-btn.primary:hover { background: rgba(45, 33, 183, 0.16) !important; }
         .mh-cache-btn.rec { background: #e03131 !important; color: #fff !important; }
         .mh-cache-btn.starting { background: #f08c00 !important; color: #fff !important; }
         .mh-cache-btn:disabled { opacity: 0.45 !important; cursor: not-allowed !important; }
@@ -2384,16 +2504,16 @@
     // ==================== 通用 MSE 媒体缓存捕捉模块（V9.0.2 默认极速 + 最小化三重保活） ====================
     const CACHE_API_BASE = 'http://127.0.0.1:23333';
     const CACHE_FLUSH_BYTES = 2 * 1024 * 1024; // 每轨满 2MB 立即刷盘
-    const CACHE_FLUSH_INTERVAL_MS = 2000;      // 或每 2 秒定时刷盘
+    const CACHE_FLUSH_INTERVAL_MS = 1000;      // 或每 1 秒定时刷盘（兼顾通知中心保存合并快速响应）
     const CACHE_DEDUP_WINDOW = 512;            // 每轨指纹去重滑动窗口
     const CACHE_SWITCH_RESET_LIMIT = 512 * 1024; // 小于 512KB 时切清晰度直接重置该轨
     const CACHE_GLOBAL_KEY = 'mh_global_cache_sessions';
     const CACHE_AUTOSTART_SESSION_KEY = 'mh_cache_autostart';
     const CACHE_TURBO_INTERVAL_MS = 700;
     const CACHE_TURBO_COOLDOWN_MS = 1100;
-    const CACHE_TURBO_TRIGGER_AHEAD_SEC = 8;
-    const CACHE_TURBO_KEEP_OVERLAP_SEC = 3;
-    const CACHE_BASE_PLAYBACK_RATE = 4;
+    const CACHE_TURBO_TRIGGER_AHEAD_SEC = 18;
+    const CACHE_TURBO_KEEP_OVERLAP_SEC = 12;
+    const CACHE_BASE_PLAYBACK_RATE = 6;
     const CACHE_TAB_ID = 'tab_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
 
     function getCachePageKey(rawUrl) {
@@ -2428,6 +2548,9 @@
         remoteActive: false,
         remoteBytes: 0,
         remotePhase: '',
+        remoteCacheId: '',
+        remotePollTimer: null,
+        diskBytes: 0,
         cacheId: '',
         sessionOpened: false,
         openingPromise: null,
@@ -2437,7 +2560,6 @@
         selectedAudioId: '',
         trackSeqCounter: { v: 0, a: 0 },
         playbackRate: CACHE_BASE_PLAYBACK_RATE,
-        turboDegraded: false,
         lastTurboAdvanceAt: 0,
         lastAutoResumeAt: 0,
         message: '',
@@ -2446,11 +2568,16 @@
         autoMergeTimer: null,
         seekGuardUntil: 0,
         seekGuardTimer: null,
-        seekGuardStartConfirmed: false,
+        seekGuardDone: false,
+        autoPlayClickAttempts: 0,
+        lastAutoPlayClickAt: 0,
+        turboReadyAt: 0,
         flushTimer: null,
         progressTimer: null,
         turboTimer: null,
         detectTimer: null,
+        directCheckTimer: null,
+        seekGuardStartedAt: 0,
         phaseTimer: null,
         keepAliveCtx: null,
         keepAliveOsc: null,
@@ -2512,6 +2639,7 @@
             CACHE_STATE.remoteActive = false;
             CACHE_STATE.remoteBytes = 0;
             CACHE_STATE.remotePhase = '';
+            CACHE_STATE.remoteCacheId = '';
             return;
         }
         const map = readGlobalCacheSessions();
@@ -2520,6 +2648,7 @@
             CACHE_STATE.remoteActive = false;
             CACHE_STATE.remoteBytes = 0;
             CACHE_STATE.remotePhase = '';
+            CACHE_STATE.remoteCacheId = '';
             return;
         }
         const maxAgeMs = entry.phase === 'paused' ? (6 * 60 * 60 * 1000) : 15000;
@@ -2528,12 +2657,58 @@
             CACHE_STATE.remoteActive = false;
             CACHE_STATE.remoteBytes = 0;
             CACHE_STATE.remotePhase = '';
+            CACHE_STATE.remoteCacheId = '';
             return;
         }
         CACHE_STATE.remoteActive = true;
         CACHE_STATE.remoteBytes = Number(entry.bytes) || 0;
         CACHE_STATE.remotePhase = String(entry.phase || 'capturing');
+        CACHE_STATE.remoteCacheId = String(entry.cacheId || '');
         renderCachePanel();
+    }
+
+    function syncCacheDiskBytes(val) {
+        const n = Number(val);
+        if (isFinite(n) && n >= 0) {
+            CACHE_STATE.diskBytes = n;
+        }
+    }
+
+    function stopRemoteCachePoll() {
+        if (CACHE_STATE.remotePollTimer) {
+            clearInterval(CACHE_STATE.remotePollTimer);
+            CACHE_STATE.remotePollTimer = null;
+        }
+    }
+
+    function pollRemoteCacheDiskBytes() {
+        if (!IS_TOP || CACHE_STATE.phase !== 'idle' || !CACHE_STATE.remoteActive || !CACHE_STATE.remoteCacheId) return;
+        const cid = CACHE_STATE.remoteCacheId;
+        gmPostJson('/cache/poll', { cacheId: cid }, 1500).then(res => {
+            if (CACHE_STATE.phase !== 'idle' || CACHE_STATE.remoteCacheId !== cid) return;
+            if (res && res.exists === false) {
+                stopRemoteCachePoll();
+                return;
+            }
+            const db = Number(res && res.diskBytes);
+            if (isFinite(db) && db >= 0 && db !== CACHE_STATE.remoteBytes) {
+                CACHE_STATE.remoteBytes = db;
+                renderCachePanel();
+            }
+        }).catch(() => { });
+    }
+
+    function startRemoteCachePoll() {
+        stopRemoteCachePoll();
+        if (!IS_TOP || !STATE.isPopupOpen || CACHE_STATE.phase !== 'idle' || !CACHE_STATE.remoteActive || !CACHE_STATE.remoteCacheId) return;
+        pollRemoteCacheDiskBytes();
+        CACHE_STATE.remotePollTimer = setInterval(() => {
+            if (!STATE.isPopupOpen || CACHE_STATE.phase !== 'idle' || !CACHE_STATE.remoteActive || !CACHE_STATE.remoteCacheId) {
+                stopRemoteCachePoll();
+                return;
+            }
+            pollRemoteCacheDiskBytes();
+        }, 2000);
     }
 
     if (IS_TOP && typeof GM_addValueChangeListener === 'function') {
@@ -2648,48 +2823,59 @@
         return { kind: isAudio ? 'audio' : 'video', ext, cleanMime: clean };
     }
 
-    // 从 fMP4 Init Segment 的 mdhd Box 提取 timescale（兼容 version 0/1）
-    function extractMp4Timescale(bytes) {
-        if (!bytes || bytes.byteLength < 32) return 0;
-        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        const end = bytes.byteLength - 28;
-        for (let i = 4; i <= end; i++) {
-            if (bytes[i] === 0x6D && bytes[i + 1] === 0x64 && bytes[i + 2] === 0x68 && bytes[i + 3] === 0x64) {
-                const boxSize = dv.getUint32(i - 4, false);
-                if (boxSize < 32 || (i - 4 + boxSize) > bytes.byteLength) continue;
-                const ver = bytes[i + 4];
-                const tsOff = (ver === 1) ? (i + 24) : (ver === 0 ? (i + 16) : -1);
-                if (tsOff < 0 || tsOff + 4 > bytes.byteLength) continue;
-                const ts = dv.getUint32(tsOff, false);
-                if (ts >= 1 && ts <= 100000000) return ts;
-            }
-        }
-        return 0;
-    }
-
-    // 从 fMP4 Media Segment 的 moof/traf/tfdt 读取精确起始时间戳（秒）
-    function extractFmp4TfdtSec(bytes, timescale) {
-        if (!bytes || !timescale || bytes.byteLength < 20) return -1;
-        const limit = Math.min(bytes.byteLength, 4096) - 16;
-        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        for (let i = 4; i <= limit; i++) {
-            if (bytes[i] === 0x74 && bytes[i + 1] === 0x66 && bytes[i + 2] === 0x64 && bytes[i + 3] === 0x74) {
-                const boxSize = dv.getUint32(i - 4, false);
-                const ver = bytes[i + 4];
-                if (ver === 0 && boxSize >= 16 && i + 12 <= bytes.byteLength) {
-                    return dv.getUint32(i + 8, false) / timescale;
-                }
-                if (ver === 1 && boxSize >= 20 && i + 16 <= bytes.byteLength) {
-                    const hi = dv.getUint32(i + 8, false);
-                    const lo = dv.getUint32(i + 12, false);
-                    return (hi * 4294967296 + lo) / timescale;
-                }
-            }
-        }
-        return -1;
-    }
-
     // 最小化后台保活：仅在活跃捕捉态临时伪装可见态 + 拦截 visibilitychange + 无声音频防降频冻结
+    // 抗后台深度节流定时器：优先用 Blob Dedicated Web Worker，CSP 拦截或异常时自动无感回退原生 setInterval
+    function createBgInterval(fn, ms) {
+        const delay = Math.max(100, Number(ms) || 1000);
+        const state = { worker: null, url: '', fallbackId: null, stopped: false };
+        const fallbackToNative = () => {
+            if (state.stopped || state.fallbackId !== null) return;
+            if (state.worker) {
+                try { state.worker.terminate(); } catch (e) { }
+                state.worker = null;
+            }
+            if (state.url) {
+                try { URL.revokeObjectURL(state.url); } catch (e) { }
+                state.url = '';
+            }
+            state.fallbackId = setInterval(() => {
+                if (!state.stopped) fn();
+            }, delay);
+        };
+        try {
+            if (typeof Worker === 'function' && typeof Blob === 'function' && typeof URL !== 'undefined' && URL && typeof URL.createObjectURL === 'function') {
+                const code = `const t=setInterval(()=>postMessage(0),${delay});onmessage=e=>{if(e.data==='stop'){clearInterval(t);close();}};`;
+                const blob = new Blob([code], { type: 'text/javascript' });
+                state.url = URL.createObjectURL(blob);
+                const worker = new Worker(state.url);
+                worker.onmessage = () => { if (!state.stopped) fn(); };
+                worker.onerror = () => fallbackToNative();
+                state.worker = worker;
+                return state;
+            }
+        } catch (e) { }
+        fallbackToNative();
+        return state;
+    }
+
+    function clearBgInterval(handle) {
+        if (!handle) return;
+        handle.stopped = true;
+        if (handle.fallbackId !== null) {
+            clearInterval(handle.fallbackId);
+            handle.fallbackId = null;
+        }
+        if (handle.worker) {
+            try { handle.worker.postMessage('stop'); } catch (e) { }
+            try { handle.worker.terminate(); } catch (e) { }
+            handle.worker = null;
+        }
+        if (handle.url) {
+            try { URL.revokeObjectURL(handle.url); } catch (e) { }
+            handle.url = '';
+        }
+    }
+
     let cacheKeepAliveInstalled = false;
     function installCacheKeepAliveGuards() {
         if (!IS_TOP || cacheKeepAliveInstalled) return;
@@ -2745,12 +2931,22 @@
                 }, 80);
             }, true);
 
-            // 用户任意交互时顺带唤醒挂起的无声保活 AudioContext
-            doc.addEventListener('pointerdown', () => {
+            // 协同驱动贴尾推进：即使后台主线程定时器被降频，只要视频仍在播就能由 timeupdate 及时滑行
+            doc.addEventListener('timeupdate', function (e) {
+                if (!CACHE_STATE.active || CACHE_STATE.closing) return;
+                const v = e && e.target;
+                if (v && v.tagName === 'VIDEO') runTurboAdvanceStep();
+            }, true);
+
+            // 用户任意交互（点击/按键）时顺带唤醒挂起的无声保活 AudioContext，争取 Chromium 免降频豁免
+            const resumeKeepAlive = () => {
                 if (CACHE_STATE.active && !CACHE_STATE.closing && CACHE_STATE.keepAliveCtx && CACHE_STATE.keepAliveCtx.state === 'suspended') {
                     CACHE_STATE.keepAliveCtx.resume().catch(() => { });
                 }
-            }, true);
+            };
+            doc.addEventListener('pointerdown', resumeKeepAlive, true);
+            doc.addEventListener('click', resumeKeepAlive, true);
+            doc.addEventListener('keydown', resumeKeepAlive, true);
         } catch (e) { }
     }
 
@@ -2770,8 +2966,8 @@
             const gain = ctx.createGain();
             osc.type = 'sine';
             osc.frequency.value = 30;
-            // 极微弱非零增益（约 -80dB），人耳无感但避免 Chromium 将全零轨判定为无音频而降频冻结
-            gain.gain.value = 0.0001;
+            // 极微弱 30Hz 非零增益（约 -66dB），人耳仍几乎不可闻，但更稳妥避开 Chromium 静音判别阈值
+            gain.gain.value = 0.0005;
             osc.connect(gain);
             gain.connect(ctx.destination);
             osc.start();
@@ -2811,71 +3007,310 @@
             clearTimeout(CACHE_STATE.detectTimer);
             CACHE_STATE.detectTimer = null;
         }
+        if (CACHE_STATE.directCheckTimer) {
+            clearInterval(CACHE_STATE.directCheckTimer);
+            CACHE_STATE.directCheckTimer = null;
+        }
         if (CACHE_STATE.phaseTimer) {
             clearTimeout(CACHE_STATE.phaseTimer);
             CACHE_STATE.phaseTimer = null;
         }
     }
 
-    function forceSeekVideosToStart(reasonText) {
+    // 记录并还原捕捉前视频的静音状态，避免暂停/保存后误改用户偏好
+    const VIDEO_ORIG_MUTED = new WeakMap();
+
+    function muteAndSpeedVideo(v) {
+        if (!v) return;
+        if (!VIDEO_ORIG_MUTED.has(v)) {
+            VIDEO_ORIG_MUTED.set(v, Boolean(v.muted));
+        }
+        v.defaultMuted = true;
+        v.muted = true;
+        v.setAttribute('muted', '');
+        if (v.playbackRate !== CACHE_STATE.playbackRate) {
+            v.playbackRate = CACHE_STATE.playbackRate;
+        }
+    }
+
+    function restoreVideosOnPauseOrStop() {
         try {
-            let sought = false;
             document.querySelectorAll('video').forEach(v => {
                 try {
-                    if (!v.muted) v.muted = true;
-                    v.setAttribute('muted', '');
-                    v.autoplay = true;
-                    if (v.playbackRate !== CACHE_STATE.playbackRate) {
-                        v.playbackRate = CACHE_STATE.playbackRate;
-                    }
-                    // 仅在尚未确认从头起播时才拦截记忆续播，防止 4X/8X 正常播过 3s 被误拉回片头死循环
-                    if (!CACHE_STATE.seekGuardStartConfirmed && isFinite(v.currentTime)) {
-                        if (v.currentTime <= 3 && !v.paused && v.readyState >= 2) {
-                            CACHE_STATE.seekGuardStartConfirmed = true;
-                        } else if (v.currentTime > 3) {
-                            v.currentTime = 0;
-                            sought = true;
-                        }
-                    }
-                    if (v.paused && typeof v.play === 'function') {
-                        const p = v.play();
-                        if (p && typeof p.catch === 'function') p.catch(() => { });
+                    v.pause();
+                    v.playbackRate = 1;
+                    if (VIDEO_ORIG_MUTED.has(v)) {
+                        const wasMuted = VIDEO_ORIG_MUTED.get(v);
+                        v.muted = wasMuted;
+                        if (!wasMuted) v.removeAttribute('muted');
                     }
                 } catch (e) { }
             });
-            // 尚未检测到 MSE 轨道时轻触常见播放器播放按钮触发拉流
-            if (CACHE_STATE.tracks.length === 0) {
-                const playSelectors = [
-                    '.dplayer-play-icon', '.art-icon-play', '.art-state',
-                    '.vjs-big-play-button', '.xgplayer-start', '.jw-icon-display',
-                    '.plyr__control--overlaid', '.bpx-player-ctrl-play'
-                ];
-                for (let i = 0; i < playSelectors.length; i++) {
-                    const btn = document.querySelector(playSelectors[i]);
-                    if (btn && typeof btn.click === 'function') {
-                        try { btn.click(); } catch (e) { }
-                        break;
+        } catch (e) { }
+    }
+
+    // 活跃捕捉态顶部轻提示浮条（单向三态：准备中 → 待手动点击 → 正在缓存捕捉，不拦截点击）
+    const CAPTURE_BANNER_PREPARING_TEXT = '● 正在准备缓存捕捉，请稍候...';
+    const CAPTURE_BANNER_DEFAULT_TEXT = '● 正在缓存捕捉（静音极速）· 请勿拖动进度条以防画面丢失，可复制新标签页观看';
+    function updateCaptureNoticeBannerText(text) {
+        try {
+            const host = document.getElementById('mh-capture-banner-host');
+            const pill = host && host.shadowRoot ? host.shadowRoot.querySelector('div') : null;
+            if (pill) pill.textContent = String(text || CAPTURE_BANNER_DEFAULT_TEXT);
+        } catch (e) { }
+    }
+    function showCaptureNoticeBanner(initialText) {
+        if (!IS_TOP) return;
+        const msg = String(initialText || CAPTURE_BANNER_DEFAULT_TEXT);
+        const mount = () => {
+            if (!CACHE_STATE.active || CACHE_STATE.closing) return;
+            const exist = document.getElementById('mh-capture-banner-host');
+            if (exist) {
+                updateCaptureNoticeBannerText(msg);
+                return;
+            }
+            if (!document.body) return;
+            const host = document.createElement('div');
+            host.id = 'mh-capture-banner-host';
+            host.style.cssText = 'all:initial;position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483647;pointer-events:none;';
+            const sr = host.attachShadow({ mode: 'open' });
+            const pill = document.createElement('div');
+            pill.style.cssText = 'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;font-size:12px;color:#fff;background:rgba(45,33,183,0.9);padding:6px 14px;border-radius:999px;box-shadow:0 4px 12px rgba(0,0,0,0.22);display:flex;align-items:center;gap:6px;white-space:nowrap;';
+            pill.textContent = msg;
+            sr.appendChild(pill);
+            document.body.appendChild(host);
+        };
+        if (document.body) mount();
+        else document.addEventListener('DOMContentLoaded', mount, { once: true });
+    }
+
+    function removeCaptureNoticeBanner() {
+        try {
+            const host = document.getElementById('mh-capture-banner-host');
+            if (host && host.parentNode) host.parentNode.removeChild(host);
+        } catch (e) { }
+    }
+
+    // 收集顶层及所有可访问的同源 iframe 文档（顺便确保挂钩同源 iframe MSE）
+    function getCaptureSearchDocs() {
+        const docs = [document];
+        if (!IS_TOP) return docs;
+        try {
+            const frames = document.querySelectorAll('iframe');
+            for (let i = 0; i < frames.length; i++) {
+                try {
+                    const cw = frames[i].contentWindow;
+                    if (cw && cw.document) {
+                        hookMsWindow(cw);
+                        docs.push(cw.document);
                     }
+                } catch (e) { }
+            }
+        } catch (e) { }
+        return docs;
+    }
+
+    function showManualPlayHint() {
+        if (!CACHE_STATE.active || CACHE_STATE.closing || CACHE_STATE.sessionOpened || CACHE_STATE.tracks.length > 0) return;
+        updateCaptureNoticeBannerText('● 请手动点击一次视频播放，开始后将自动静音捕捉');
+        if (!CACHE_STATE.message) {
+            CACHE_STATE.message = '待点播';
+            CACHE_STATE.messageType = '';
+            scheduleCacheUiUpdate();
+        }
+    }
+
+    // 常见播放器播放按钮精确选择器（自定义无语义播放壳交由下方覆盖层冒泡兜底）
+    const AUTO_PLAY_SELECTORS = [
+        '.dplayer-play-icon', '.art-icon-play', '.art-state',
+        '.vjs-big-play-button', '.xgplayer-start', '.jw-icon-display',
+        '.plyr__control--overlaid', '.bpx-player-ctrl-play',
+        '.shaka-play-button', '.shaka-small-play-button', '.vjs-play-control',
+        '.plyr__control[data-plyr="play"]'
+    ];
+
+    function tryClickAutoPlayButton(docs) {
+        const searchDocs = docs || getCaptureSearchDocs();
+        for (let d = 0; d < searchDocs.length; d++) {
+            const doc = searchDocs[d];
+            for (let i = 0; i < AUTO_PLAY_SELECTORS.length; i++) {
+                let nodes = null;
+                try { nodes = doc.querySelectorAll(AUTO_PLAY_SELECTORS[i]); } catch (e) { continue; }
+                for (let j = 0; j < nodes.length; j++) {
+                    const el = nodes[j];
+                    if (!el || typeof el.click !== 'function') continue;
+                    if (String(el.tagName || '').toUpperCase() === 'A') continue;
+                    if ((el.offsetWidth || 0) < 20 && (el.offsetHeight || 0) < 20) continue;
+                    try { el.click(); return true; } catch (e) { }
                 }
             }
-            if (sought) {
-                CACHE_STATE.message = reasonText || '已归零从头捕捉';
-                CACHE_STATE.messageType = 'ok';
-                scheduleCacheUiUpdate();
+        }
+        // 精准兜底：所有按钮选择器均未命中且尚未收到正片字节时，唤醒已挂载 blob: src 且 readyState===0 的可见 <video>；
+        // 若播放器上方覆盖了无语义播放壳（如 .rv-player 内 z-index:8 的 SVG 遮罩层），优先向容器内中心元素派发冒泡 click（兼容 SVGElement）
+        if (getTotalCapturedMediaBytes() === 0) {
+            for (let d = 0; d < searchDocs.length; d++) {
+                const doc = searchDocs[d];
+                const win = doc.defaultView || window;
+                let videos = [];
+                try { videos = doc.querySelectorAll('video'); } catch (e) { continue; }
+                for (let i = 0; i < videos.length; i++) {
+                    const v = videos[i];
+                    if (!v || typeof v.getBoundingClientRect !== 'function') continue;
+                    const s = String(v.currentSrc || v.src || '');
+                    // 仅按 blob: 与 readyState===0 过滤，避免浏览器/播放器假播放态（paused=false, waiting）挡死覆盖层点击
+                    if (!/^blob:/i.test(s) || v.readyState !== 0) continue;
+                    const rect = v.getBoundingClientRect();
+                    if (rect.width < 20 || rect.height < 20) continue;
+                    let target = null;
+                    const cx = rect.left + rect.width / 2;
+                    const cy = rect.top + rect.height / 2;
+                    const vw = win.innerWidth || (doc.documentElement && doc.documentElement.clientWidth) || 0;
+                    const vh = win.innerHeight || (doc.documentElement && doc.documentElement.clientHeight) || 0;
+                    if (typeof doc.elementFromPoint === 'function' && cx >= 0 && cy >= 0 && cx <= vw && cy <= vh) {
+                        const topEl = doc.elementFromPoint(cx, cy);
+                        if (topEl) {
+                            // 排除 MediaHunter 自身 UI 与带 href 的外链，避免误点弹窗或跳转广告
+                            const isSelfUi = topEl.closest && topEl.closest('#mh-shadow-host, #mh-capture-banner-host');
+                            const isLink = topEl.closest && topEl.closest('a[href]');
+                            if (isSelfUi || isLink) continue;
+                            const p1 = v.parentElement;
+                            const p2 = (p1 && p1.parentElement && p1.parentElement !== doc.body && p1.parentElement !== doc.documentElement) ? p1.parentElement : null;
+                            const insidePlayer = topEl === v || (p1 && p1.contains && p1.contains(topEl)) || (p2 && p2.contains && p2.contains(topEl));
+                            if (insidePlayer) target = topEl;
+                        }
+                    }
+                    if (!target) target = v;
+                    // 若无覆盖层（直接命中 video 本身）且已处于非暂停加载态，则跳过避免 toggle 暂停
+                    if (target === v && !v.paused) continue;
+                    try {
+                        // 切勿传入 view：Tampermonkey 沙箱 window 为 Proxy，传入会触发 Failed to convert value to 'Window'
+                        const MouseEvt = (typeof MouseEvent === 'function') ? MouseEvent : win.MouseEvent;
+                        target.dispatchEvent(new MouseEvt('click', { bubbles: true, cancelable: true }));
+                        return true;
+                    } catch (e) { }
+                }
+            }
+        }
+        return false;
+    }
+
+    // 选中主正片 <video>（优先长时长与大画面），避免隐藏小广告视频干扰单次清零
+    function pickMainVideoForSeekGuard(docs) {
+        const searchDocs = docs || getCaptureSearchDocs();
+        let best = null;
+        let bestScore = -1;
+        for (let d = 0; d < searchDocs.length; d++) {
+            let videos = [];
+            try { videos = searchDocs[d].querySelectorAll('video'); } catch (e) { continue; }
+            for (let i = 0; i < videos.length; i++) {
+                const v = videos[i];
+                if (!v || v.readyState < 1 || !isFinite(v.currentTime)) continue;
+                const area = (v.videoWidth || 0) * (v.videoHeight || 0);
+                const durBonus = (isFinite(v.duration) && v.duration > 30) ? 100000000 : 0;
+                const score = durBonus + area;
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = v;
+                }
+            }
+        }
+        return best;
+    }
+
+    // 起播仅执行一次进度清零；readyState===0 时不抢先调 v.play() 制造假播放死锁，交由按钮/覆盖层点击触发拉流
+    function runSeekGuardStep() {
+        try {
+            const docs = getCaptureSearchDocs();
+            let hasAnyVideo = false;
+            let anyReallyPlaying = false;
+            for (let d = 0; d < docs.length; d++) {
+                let videos = [];
+                try { videos = docs[d].querySelectorAll('video'); } catch (e) { continue; }
+                for (let i = 0; i < videos.length; i++) {
+                    const v = videos[i];
+                    if (!v) continue;
+                    hasAnyVideo = true;
+                    try {
+                        muteAndSpeedVideo(v);
+                        v.autoplay = true;
+                        // 仅对已加载元数据/缓冲（readyState>=1）的视频调 play()，避免空壳视频同步置 paused=false 进 waiting 死锁
+                        if (v.readyState >= 1) {
+                            if (v.paused && typeof v.play === 'function') {
+                                const p = v.play();
+                                if (p && typeof p.catch === 'function') {
+                                    p.catch((err) => {
+                                        const waitedMs = CACHE_STATE.seekGuardStartedAt > 0 ? (Date.now() - CACHE_STATE.seekGuardStartedAt) : 0;
+                                        if (err && err.name === 'NotAllowedError' &&
+                                            (CACHE_STATE.autoPlayClickAttempts >= 5 || (CACHE_STATE.autoPlayClickAttempts === 0 && waitedMs >= 15000))) {
+                                            showManualPlayHint();
+                                        }
+                                    });
+                                }
+                            } else if (!v.paused) {
+                                anyReallyPlaying = true;
+                            }
+                        }
+                    } catch (e) { }
+                }
+            }
+
+            // 单次清零：仅在首次看到有效主正片时执行一次，后续播什么录什么
+            if (!CACHE_STATE.seekGuardDone) {
+                const mainVideo = pickMainVideoForSeekGuard(docs);
+                if (mainVideo) {
+                    CACHE_STATE.seekGuardDone = true;
+                    if (mainVideo.currentTime > 1) {
+                        try { mainVideo.currentTime = 0; } catch (e) { }
+                    }
+                    // 清零完成后留 3s 短缓冲再交由贴尾推进接管
+                    CACHE_STATE.turboReadyAt = Date.now() + 3000;
+                }
+            }
+
+            // 自动点播重试与状态驱动手动提示：删除盲倒计时后，仅在 5 次试完满 2s 或始终无目标满 15s 时才提示手动点击
+            const now = Date.now();
+            const mediaStarted = getTotalCapturedMediaBytes() > 0;
+            const elapsedMs = CACHE_STATE.seekGuardStartedAt > 0 ? (now - CACHE_STATE.seekGuardStartedAt) : 0;
+            const autoClickExhausted = CACHE_STATE.autoPlayClickAttempts >= 5 && (now - CACHE_STATE.lastAutoPlayClickAt) >= 2000;
+            const noClickTargetTimedOut = CACHE_STATE.autoPlayClickAttempts === 0 && elapsedMs >= 15000;
+            let clickedThisTick = false;
+            if (!mediaStarted && (!hasAnyVideo || !anyReallyPlaying) &&
+                CACHE_STATE.autoPlayClickAttempts < 5 && (now - CACHE_STATE.lastAutoPlayClickAt) >= 2000) {
+                if (tryClickAutoPlayButton(docs)) {
+                    CACHE_STATE.lastAutoPlayClickAt = now;
+                    CACHE_STATE.autoPlayClickAttempts++;
+                    clickedThisTick = true;
+                }
+            }
+            if (!clickedThisTick && !mediaStarted && !anyReallyPlaying && !CACHE_STATE.sessionOpened &&
+                CACHE_STATE.tracks.length === 0 && (autoClickExhausted || noClickTargetTimedOut)) {
+                showManualPlayHint();
+            }
+
+            // 仅在单次清零完成且（已收到正片字节或已耗尽真实点击重试次数）时停止守卫定时器
+            if (CACHE_STATE.seekGuardDone && (mediaStarted || CACHE_STATE.autoPlayClickAttempts >= 5)) {
+                stopSeekGuard();
             }
         } catch (e) { }
     }
 
     function startSeekGuard() {
-        CACHE_STATE.seekGuardUntil = Date.now() + 15000;
-        CACHE_STATE.seekGuardStartConfirmed = false;
+        const now = Date.now();
+        CACHE_STATE.seekGuardStartedAt = now;
+        CACHE_STATE.seekGuardUntil = now + 20000;
+        CACHE_STATE.seekGuardDone = false;
+        CACHE_STATE.autoPlayClickAttempts = 0;
+        CACHE_STATE.lastAutoPlayClickAt = 0;
+        CACHE_STATE.turboReadyAt = Date.now() + 3000;
         if (CACHE_STATE.seekGuardTimer) clearInterval(CACHE_STATE.seekGuardTimer);
         CACHE_STATE.seekGuardTimer = setInterval(() => {
-            if (!CACHE_STATE.active || CACHE_STATE.closing || Date.now() > CACHE_STATE.seekGuardUntil) {
+            const mediaStarted = getTotalCapturedMediaBytes() > 0;
+            const guardFinished = CACHE_STATE.seekGuardDone && (mediaStarted || CACHE_STATE.autoPlayClickAttempts >= 5);
+            if (!CACHE_STATE.active || CACHE_STATE.closing || guardFinished || Date.now() > CACHE_STATE.seekGuardUntil) {
                 stopSeekGuard();
                 return;
             }
-            forceSeekVideosToStart('已拦截续播，正从 00:00 捕捉');
+            runSeekGuardStep();
         }, 400);
     }
 
@@ -2887,11 +3322,10 @@
         }
     }
 
-    // 极速贴尾推进：仅在包含 currentTime 的连续缓冲区间内贴尾滑行，留 3s 重叠且保留 4X 静音兜底
+    // 极速贴尾推进：起播清零后留 3s 短缓冲接管，仅在包含 currentTime 的连续缓冲区间内贴尾滑行
     function runTurboAdvanceStep() {
-        if (!CACHE_STATE.active || CACHE_STATE.closing || CACHE_STATE.turboDegraded) return;
-        // 若仍在防续播守卫期且尚未确认从头起播，暂停推进避免乒乓回弹
-        if (Date.now() < CACHE_STATE.seekGuardUntil && !CACHE_STATE.seekGuardStartConfirmed) return;
+        if (!CACHE_STATE.active || CACHE_STATE.closing) return;
+        if (Date.now() < (CACHE_STATE.turboReadyAt || 0)) return;
         const now = Date.now();
         if (now - CACHE_STATE.lastTurboAdvanceAt < CACHE_TURBO_COOLDOWN_MS) return;
 
@@ -2901,8 +3335,7 @@
                 const v = videos[i];
                 if (!v || v.ended || !isFinite(v.currentTime) || !v.buffered || v.buffered.length === 0) continue;
                 try {
-                    if (!v.muted) v.muted = true;
-                    if (v.playbackRate !== CACHE_STATE.playbackRate) v.playbackRate = CACHE_STATE.playbackRate;
+                    muteAndSpeedVideo(v);
                     if (v.paused && typeof v.play === 'function') {
                         const p = v.play();
                         if (p && typeof p.catch === 'function') p.catch(() => { });
@@ -2926,13 +3359,13 @@
     }
 
     function startTurboAdvance() {
-        if (CACHE_STATE.turboTimer || CACHE_STATE.turboDegraded) return;
-        CACHE_STATE.turboTimer = setInterval(runTurboAdvanceStep, CACHE_TURBO_INTERVAL_MS);
+        if (CACHE_STATE.turboTimer) return;
+        CACHE_STATE.turboTimer = createBgInterval(runTurboAdvanceStep, CACHE_TURBO_INTERVAL_MS);
     }
 
     function stopTurboAdvance() {
         if (CACHE_STATE.turboTimer) {
-            clearInterval(CACHE_STATE.turboTimer);
+            clearBgInterval(CACHE_STATE.turboTimer);
             CACHE_STATE.turboTimer = null;
         }
     }
@@ -2957,11 +3390,10 @@
                     } catch (e) { }
                 });
             } catch (e) { }
-            const total = getTotalCapturedMediaBytes();
             upsertGlobalCacheSession({
                 cacheId: CACHE_STATE.cacheId,
                 phase: CACHE_STATE.phase === 'starting' ? 'starting' : 'capturing',
-                bytes: total,
+                bytes: CACHE_STATE.diskBytes,
                 trackCount: CACHE_STATE.tracks.length
             });
             scheduleCacheUiUpdate();
@@ -2988,10 +3420,6 @@
             initSegment: null,
             initHash: '',
             initSent: false,
-            timescale: 0,
-            lastSegSec: -1,
-            gapCount: 0,
-            gapInfo: '',
             pendingReset: false,
             pendingChunks: [],
             pendingBytes: 0,
@@ -3028,9 +3456,6 @@
     function resetTrackRuntimeStats() {
         CACHE_STATE.tracks.forEach(t => {
             t.initSent = false;
-            t.lastSegSec = -1;
-            t.gapCount = 0;
-            t.gapInfo = '';
             t.pendingReset = false;
             t.pendingChunks = [];
             t.pendingBytes = 0;
@@ -3097,12 +3522,16 @@
     function handleCacheServerUnavailable() {
         CACHE_STATE.active = false;
         CACHE_STATE.closing = true;
+        CACHE_STATE.internalPausing = true;
         CACHE_STATE.phase = 'idle';
         CACHE_STATE.sessionOpened = false;
         CACHE_STATE.serverUnreachable = true;
+        CACHE_STATE.diskBytes = 0;
         CACHE_STATE.cacheId = '';
         CACHE_STATE.openingPromise = null;
         stopCaptureTimers();
+        removeCaptureNoticeBanner();
+        restoreVideosOnPauseOrStop();
         removeGlobalCacheSession(true);
         CACHE_STATE.tracks.forEach(t => {
             t.pendingChunks = [];
@@ -3143,10 +3572,14 @@
     function handleCacheMergedByToast() {
         CACHE_STATE.active = false;
         CACHE_STATE.closing = true;
+        CACHE_STATE.internalPausing = true;
         CACHE_STATE.phase = 'idle';
         CACHE_STATE.sessionOpened = false;
         stopCaptureTimers();
+        removeCaptureNoticeBanner();
+        restoreVideosOnPauseOrStop();
         removeGlobalCacheSession(true);
+        CACHE_STATE.diskBytes = 0;
         CACHE_STATE.cacheId = '';
         CACHE_STATE.openingPromise = null;
         resetTrackRuntimeStats();
@@ -3172,7 +3605,7 @@
             const cacheId = await ensureCacheSessionOpen();
             if (!cacheId) return;
             const blob = new Blob(chunksToSend, { type: 'application/octet-stream' });
-            await gmPostBinary('/cache/chunk', blob, {
+            const chunkRes = await gmPostBinary('/cache/chunk', blob, {
                 'Content-Type': 'application/octet-stream',
                 'X-Cache-Id': cacheId,
                 'X-Track-Id': track.id,
@@ -3180,6 +3613,19 @@
                 'X-Seq': String(seqNum),
                 'X-Reset': resetFlag
             });
+            try {
+                const payload = JSON.parse((chunkRes && chunkRes.responseText) || '{}');
+                if (payload && payload.diskBytes !== undefined) {
+                    syncCacheDiskBytes(payload.diskBytes);
+                    scheduleCacheUiUpdate();
+                }
+                // 通知中心触发合并时，跳出当前 uploadChain tick 再调 saveAndMergeCache，防止 Promise 自等待死锁
+                if (payload && payload.mergeRequested && CACHE_STATE.active && !CACHE_STATE.closing) {
+                    setTimeout(() => {
+                        if (CACHE_STATE.active && !CACHE_STATE.closing) saveAndMergeCache(false);
+                    }, 0);
+                }
+            } catch (e) { }
         }).catch((err) => {
             if (err && String(err.message) === 'cache_closing') return;
             // 若后端返回 404，说明用户已在 Win11 通知中心点击「保存合并」或会话已结束
@@ -3203,15 +3649,38 @@
 
     function startCacheFlushTimer() {
         if (CACHE_STATE.flushTimer) return;
-        CACHE_STATE.flushTimer = setInterval(() => {
+        CACHE_STATE.flushTimer = createBgInterval(() => {
             if (!CACHE_STATE.active || CACHE_STATE.closing) return;
-            flushAllCacheTracks(true);
+            const hasPending = CACHE_STATE.tracks.some(t => t.pendingBytes > 0);
+            if (hasPending) {
+                flushAllCacheTracks(true);
+            } else if (CACHE_STATE.cacheId) {
+                // 无待发分片时轻量轮询 /cache/poll，确保及时响应通知栏「保存合并」并回写 merge.ready
+                const cid = CACHE_STATE.cacheId;
+                gmPostJson('/cache/poll', { cacheId: cid }, 1500).then(res => {
+                    if (!CACHE_STATE.active || CACHE_STATE.closing || CACHE_STATE.cacheId !== cid) return;
+                    if (res && res.exists === false) handleCacheMergedByToast();
+                    else {
+                        if (res && res.diskBytes !== undefined) {
+                            syncCacheDiskBytes(res.diskBytes);
+                            upsertGlobalCacheSession({
+                                cacheId: cid,
+                                phase: CACHE_STATE.phase === 'starting' ? 'starting' : 'capturing',
+                                bytes: CACHE_STATE.diskBytes,
+                                trackCount: CACHE_STATE.tracks.length
+                            });
+                            scheduleCacheUiUpdate();
+                        }
+                        if (res && res.mergeRequested) saveAndMergeCache(false);
+                    }
+                }).catch(() => { });
+            }
         }, CACHE_FLUSH_INTERVAL_MS);
     }
 
     function stopCacheFlushTimer() {
         if (CACHE_STATE.flushTimer) {
-            clearInterval(CACHE_STATE.flushTimer);
+            clearBgInterval(CACHE_STATE.flushTimer);
             CACHE_STATE.flushTimer = null;
         }
     }
@@ -3228,13 +3697,20 @@
         });
     }
 
-    // 一键默认启动：直接在当前标签页刷新并静音从头以极速捕捉（想同时观看可自行复制标签页）
+    // 一键默认启动：先呈现「刷新中」视觉反馈，再刷新当前页并以极速静音从头捕捉
     function startCacheByReload() {
+        if (CACHE_STATE.phase === 'reloading') return;
         if (CACHE_STATE.remoteActive && CACHE_STATE.phase === 'idle') return;
         try {
             window.sessionStorage.setItem(CACHE_AUTOSTART_SESSION_KEY, '1');
         } catch (e) { }
-        window.location.reload();
+        CACHE_STATE.phase = 'reloading';
+        CACHE_STATE.message = '正在刷新...';
+        CACHE_STATE.messageType = '';
+        renderCachePanel();
+        setTimeout(() => {
+            window.location.reload();
+        }, 80);
     }
 
     async function openCacheSessionAndBegin() {
@@ -3246,23 +3722,26 @@
             clearTimeout(CACHE_STATE.detectTimer);
             CACHE_STATE.detectTimer = null;
         }
+        if (CACHE_STATE.directCheckTimer) {
+            clearInterval(CACHE_STATE.directCheckTimer);
+            CACHE_STATE.directCheckTimer = null;
+        }
         try {
             const cid = await ensureCacheSessionOpen();
             CACHE_STATE.phase = 'starting';
             CACHE_STATE.message = '';
             CACHE_STATE.messageType = '';
             startSilentKeepAliveAudio();
+            showCaptureNoticeBanner(CAPTURE_BANNER_DEFAULT_TEXT);
             startCacheFlushTimer();
             seedInitSegments();
             flushAllCacheTracks(true);
             startProgressTimer();
-            if (!CACHE_STATE.turboDegraded) {
-                startTurboAdvance();
-            }
+            startTurboAdvance();
             upsertGlobalCacheSession({
                 cacheId: cid,
                 phase: 'starting',
-                bytes: getTotalCapturedMediaBytes(),
+                bytes: CACHE_STATE.diskBytes,
                 trackCount: CACHE_STATE.tracks.length
             });
             scheduleCacheUiUpdate();
@@ -3275,7 +3754,7 @@
                     upsertGlobalCacheSession({
                         cacheId: CACHE_STATE.cacheId,
                         phase: 'capturing',
-                        bytes: getTotalCapturedMediaBytes(),
+                        bytes: CACHE_STATE.diskBytes,
                         trackCount: CACHE_STATE.tracks.length
                     });
                     renderCachePanel();
@@ -3286,6 +3765,64 @@
         }
     }
 
+    // 判定当前页面是否正播放非 MSE 直链视频（排除 duration <= 20s 的短贴片广告）
+    function inspectMseDirectState() {
+        const videoInfo = [];
+        let hasHttpDirect = false;
+        let hasReadyLongHttpDirect = false;
+        let hasBlobVideo = false;
+        try {
+            document.querySelectorAll('video').forEach(v => {
+                const s = String(v.currentSrc || v.src || '');
+                if (/^blob:/i.test(s)) {
+                    hasBlobVideo = true;
+                } else if (/^https?:/i.test(s)) {
+                    hasHttpDirect = true;
+                    const dur = v.duration;
+                    const isLongOrUnknown = (!isFinite(dur) || dur <= 0 || dur > 20);
+                    if (v.readyState >= 2 && isLongOrUnknown) {
+                        hasReadyLongHttpDirect = true;
+                    }
+                }
+                videoInfo.push({ srcPrefix: s.slice(0, 60), readyState: v.readyState, paused: v.paused });
+            });
+        } catch (e) { }
+        return { videoInfo, hasHttpDirect, hasReadyLongHttpDirect, hasBlobVideo };
+    }
+
+    async function finishCacheDetectFailure(forceDirectHint = false) {
+        if (CACHE_STATE.sessionOpened || CACHE_STATE.closing) return;
+        scanSameOriginIframesForMse();
+        const st = inspectMseDirectState();
+        let crossFrames = 0;
+        let sameFrames = 0;
+        try {
+            document.querySelectorAll('iframe').forEach(fr => {
+                try { if (fr.contentWindow && fr.contentWindow.document) sameFrames++; }
+                catch (e) { crossFrames++; }
+            });
+        } catch (e) { }
+        try { console.warn('[MediaHunter] 缓存捕捉未检测到 MSE:', { videos: st.videoInfo, sameOriginIframes: sameFrames, crossOriginIframes: crossFrames }); } catch (e) { }
+
+        CACHE_STATE.active = false;
+        CACHE_STATE.closing = true;
+        CACHE_STATE.internalPausing = true;
+        CACHE_STATE.phase = 'idle';
+        stopCaptureTimers();
+        removeCaptureNoticeBanner();
+        restoreVideosOnPauseOrStop();
+        removeGlobalCacheSession(true);
+        const isDirectOnly = forceDirectHint || (st.hasHttpDirect && !st.hasBlobVideo);
+        CACHE_STATE.message = isDirectOnly ? '非MSE直链' : '未检测到MSE';
+        CACHE_STATE.messageType = 'err';
+        renderCachePanel();
+        const safeTitle = String(document.title || window.location.hostname || '当前页面').slice(0, 80);
+        const reasonMsg = isDirectOnly
+            ? `当前视频为直链非 MSE，请直接用列表下载：${safeTitle}`
+            : `未检测到可捕获的 MSE 媒体流：${safeTitle}`;
+        await sendDesktopNotify('下载失败', reasonMsg);
+    }
+
     function activateCacheAutoStart() {
         if (!IS_TOP || !cacheAutoStartPending) return;
         cacheAutoStartPending = false;
@@ -3294,13 +3831,14 @@
         CACHE_STATE.internalPausing = false;
         CACHE_STATE.phase = 'starting';
         CACHE_STATE.sessionOpened = false;
+        CACHE_STATE.diskBytes = 0;
         CACHE_STATE.serverUnreachable = false;
-        CACHE_STATE.turboDegraded = false;
         CACHE_STATE.lastTurboAdvanceAt = 0;
         CACHE_STATE.playbackRate = CACHE_BASE_PLAYBACK_RATE;
         CACHE_STATE.message = '';
         CACHE_STATE.messageType = '';
         startSilentKeepAliveAudio();
+        showCaptureNoticeBanner(CAPTURE_BANNER_PREPARING_TEXT);
         upsertGlobalCacheSession({
             cacheId: '',
             phase: 'starting',
@@ -3310,21 +3848,34 @@
         scheduleCacheUiUpdate();
         startSeekGuard();
 
-        // 25s 内未检测到任何 MSE 轨道时，弹出 Win11「下载失败」通知并复位
+        // 快速退出：连续 4s 检测到已就绪的非 MSE 长直链（且无 blob 视频与 MSE 轨道）时立刻提示复位，不必傻等 25s
+        if (CACHE_STATE.directCheckTimer) clearInterval(CACHE_STATE.directCheckTimer);
+        let directHitCount = 0;
+        CACHE_STATE.directCheckTimer = setInterval(() => {
+            if (!CACHE_STATE.active || CACHE_STATE.closing || CACHE_STATE.sessionOpened || CACHE_STATE.tracks.length > 0) {
+                if (CACHE_STATE.directCheckTimer) {
+                    clearInterval(CACHE_STATE.directCheckTimer);
+                    CACHE_STATE.directCheckTimer = null;
+                }
+                return;
+            }
+            const st = inspectMseDirectState();
+            if (st.hasReadyLongHttpDirect && !st.hasBlobVideo) {
+                directHitCount++;
+                if (directHitCount >= 4) {
+                    finishCacheDetectFailure(true);
+                }
+            } else {
+                directHitCount = 0;
+            }
+        }, 1000);
+
+        // 25s 总超时兜底
         if (CACHE_STATE.detectTimer) clearTimeout(CACHE_STATE.detectTimer);
         CACHE_STATE.detectTimer = setTimeout(async () => {
             CACHE_STATE.detectTimer = null;
             if (!CACHE_STATE.sessionOpened && CACHE_STATE.tracks.length === 0) {
-                CACHE_STATE.active = false;
-                CACHE_STATE.closing = true;
-                CACHE_STATE.phase = 'idle';
-                stopCaptureTimers();
-                removeGlobalCacheSession(true);
-                CACHE_STATE.message = '未检测到MSE';
-                CACHE_STATE.messageType = 'err';
-                renderCachePanel();
-                const safeTitle = String(document.title || window.location.hostname || '当前页面').slice(0, 80);
-                await sendDesktopNotify('下载失败', `未检测到可捕获的 MSE 媒体流：${safeTitle}`);
+                await finishCacheDetectFailure(false);
             } else if (!CACHE_STATE.sessionOpened && CACHE_STATE.tracks.length > 0) {
                 openCacheSessionAndBegin();
             }
@@ -3345,21 +3896,18 @@
         stopProgressTimer();
         stopCacheFlushTimer();
         stopSilentKeepAliveAudio();
+        removeCaptureNoticeBanner();
         if (CACHE_STATE.autoMergeTimer) {
             clearTimeout(CACHE_STATE.autoMergeTimer);
             CACHE_STATE.autoMergeTimer = null;
         }
-        try {
-            document.querySelectorAll('video').forEach(v => {
-                try { v.pause(); } catch (e) { }
-            });
-        } catch (e) { }
+        restoreVideosOnPauseOrStop();
         await flushAllCacheTracks(true);
         if (!CACHE_STATE.serverUnreachable && !CACHE_STATE.closing) {
             upsertGlobalCacheSession({
                 cacheId: CACHE_STATE.cacheId,
                 phase: 'paused',
-                bytes: getTotalCapturedMediaBytes(),
+                bytes: CACHE_STATE.diskBytes,
                 trackCount: CACHE_STATE.tracks.length
             });
             CACHE_STATE.message = '';
@@ -3376,16 +3924,14 @@
         CACHE_STATE.message = '';
         CACHE_STATE.messageType = '';
         startSilentKeepAliveAudio();
+        showCaptureNoticeBanner(CAPTURE_BANNER_DEFAULT_TEXT);
         startCacheFlushTimer();
         startProgressTimer();
-        if (!CACHE_STATE.turboDegraded) {
-            startTurboAdvance();
-        }
+        startTurboAdvance();
         try {
             document.querySelectorAll('video').forEach(v => {
                 try {
-                    v.muted = true;
-                    v.playbackRate = CACHE_STATE.playbackRate;
+                    muteAndSpeedVideo(v);
                     const p = v.play();
                     if (p && typeof p.catch === 'function') p.catch(() => { });
                 } catch (e) { }
@@ -3394,7 +3940,7 @@
         upsertGlobalCacheSession({
             cacheId: CACHE_STATE.cacheId,
             phase: 'capturing',
-            bytes: getTotalCapturedMediaBytes(),
+            bytes: CACHE_STATE.diskBytes,
             trackCount: CACHE_STATE.tracks.length
         });
         renderCachePanel();
@@ -3404,12 +3950,18 @@
         const oldCacheId = CACHE_STATE.cacheId;
         CACHE_STATE.active = false;
         CACHE_STATE.closing = true;
+        CACHE_STATE.internalPausing = true;
         CACHE_STATE.phase = 'idle';
         CACHE_STATE.sessionOpened = false;
         CACHE_STATE.remoteActive = false;
         CACHE_STATE.remoteBytes = 0;
-        CACHE_STATE.turboDegraded = false;
+        CACHE_STATE.remoteCacheId = '';
+        CACHE_STATE.diskBytes = 0;
+        stopRemoteCachePoll();
+        CACHE_STATE.playbackRate = CACHE_BASE_PLAYBACK_RATE;
         stopCaptureTimers();
+        removeCaptureNoticeBanner();
+        if (oldCacheId) restoreVideosOnPauseOrStop();
         removeGlobalCacheSession(true);
         CACHE_STATE.cacheId = '';
         CACHE_STATE.openingPromise = null;
@@ -3435,12 +3987,14 @@
         }
         CACHE_STATE.active = false;
         CACHE_STATE.closing = true;
+        CACHE_STATE.internalPausing = true;
         CACHE_STATE.phase = 'idle';
         CACHE_STATE.sessionOpened = false;
-        CACHE_STATE.turboDegraded = false;
+        CACHE_STATE.playbackRate = CACHE_BASE_PLAYBACK_RATE;
         stopCaptureTimers();
+        removeCaptureNoticeBanner();
+        restoreVideosOnPauseOrStop();
         removeGlobalCacheSession(true);
-        const hadGap = CACHE_STATE.tracks.some(t => t.gapCount > 0);
         CACHE_STATE.message = isAuto ? '自动合并中...' : '正在合并...';
         CACHE_STATE.messageType = '';
         scheduleCacheUiUpdate();
@@ -3476,8 +4030,8 @@
                 audioTrackId: aTrack ? aTrack.id : ''
             }, 8000);
             resetTrackRuntimeStats();
-            CACHE_STATE.message = hadGap ? '已合并(缺段)' : '已提交合并';
-            CACHE_STATE.messageType = hadGap ? 'err' : 'ok';
+            CACHE_STATE.message = '已提交合并';
+            CACHE_STATE.messageType = 'ok';
         } catch (e) {
             CACHE_STATE.message = '请先启动本地服务';
             CACHE_STATE.messageType = 'err';
@@ -3485,245 +4039,229 @@
         scheduleCacheUiUpdate();
     }
 
+    // 扫描并挂钩所有可访问的同源子 iframe，避免播放器内核放在 iframe 内导致漏检
+    function scanSameOriginIframesForMse() {
+        if (!IS_TOP) return;
+        try {
+            const frames = document.querySelectorAll('iframe');
+            for (let i = 0; i < frames.length; i++) {
+                try {
+                    const cw = frames[i].contentWindow;
+                    if (cw && cw.document) hookMsWindow(cw);
+                } catch (e) { }
+            }
+        } catch (e) { }
+    }
+
+    // 从 fMP4 Init Segment 的 hdlr Box 兜底判断音视频类型（仅在错过 addSourceBuffer 时使用）
+    function sniffTrackKindFromBytes(bytes) {
+        if (!bytes || bytes.byteLength < 8) return { kind: 'video', ext: 'mp4' };
+        if (bytes[0] === 0x1A && bytes[1] === 0x45 && bytes[2] === 0xDF && bytes[3] === 0xA3) {
+            return { kind: 'video', ext: 'webm' };
+        }
+        const limit = Math.min(bytes.byteLength, 4096) - 4;
+        for (let i = 0; i <= limit; i++) {
+            // 'soun'
+            if (bytes[i] === 0x73 && bytes[i + 1] === 0x6F && bytes[i + 2] === 0x75 && bytes[i + 3] === 0x6E) {
+                return { kind: 'audio', ext: 'm4a' };
+            }
+            // 'vide'
+            if (bytes[i] === 0x76 && bytes[i + 1] === 0x69 && bytes[i + 2] === 0x64 && bytes[i + 3] === 0x65) {
+                return { kind: 'video', ext: 'mp4' };
+            }
+        }
+        return { kind: 'video', ext: 'mp4' };
+    }
+
     function setupMediaSourceCapture() {
         if (!IS_TOP) return;
-        const targetWin = PAGE_WIN;
-        if (!targetWin) return;
-        const msCtors = [];
-        if (typeof targetWin.MediaSource === 'function') msCtors.push(targetWin.MediaSource);
-        if (typeof targetWin.ManagedMediaSource === 'function') msCtors.push(targetWin.ManagedMediaSource);
-        if (msCtors.length === 0) return;
+        hookMsWindow(PAGE_WIN);
+        scanSameOriginIframesForMse();
 
-        const markNative = (fn, name) => {
-            try {
-                Object.defineProperty(fn, 'toString', {
-                    value: exportToPage(function () { return `function ${name}() { [native code] }`; }),
-                    configurable: true
-                });
-            } catch (e) { }
-            return fn;
-        };
+        const handleAddSourceBuffer = (msInstance, sb, mime) => {
+            if (!sb) return;
+            let entry = TRACKED_SOURCE_BUFFERS.get(sb);
+            if (entry) return entry;
+            const { kind, ext } = parseMseMime(mime);
+            const track = createCacheTrack(kind, mime, ext, msInstance);
+            entry = { track, mseRef: msInstance };
+            TRACKED_SOURCE_BUFFERS.set(sb, entry);
 
-        const hookCtor = (ctor) => {
-            if (!ctor || !ctor.prototype || typeof ctor.prototype.addSourceBuffer !== 'function') return;
-            const proto = ctor.prototype;
-            const originalAddSourceBuffer = proto.addSourceBuffer;
-            const originalEndOfStream = proto.endOfStream;
-
-            const wrappedAddSourceBuffer = function (mime) {
-                const msInstance = this;
-                const sb = originalAddSourceBuffer.apply(this, arguments);
-                try {
-                    const { kind, ext } = parseMseMime(mime);
-                    let activeTrack = createCacheTrack(kind, mime, ext, msInstance);
-
-                    if (cacheAutoStartPending) {
-                        activateCacheAutoStart();
-                    } else if (CACHE_STATE.active && !CACHE_STATE.closing && !CACHE_STATE.sessionOpened) {
-                        openCacheSessionAndBegin();
-                    }
-
-                    const origAppend = sb.appendBuffer;
-                    if (typeof origAppend === 'function') {
-                        const wrappedAppend = function (data) {
-                            try {
-                                const segKind = detectMseSegmentKind(data, activeTrack.ext);
-                                if (segKind === 'init') {
-                                    const copy = cloneBufferBytes(data);
-                                    if (copy && copy.byteLength > 0) {
-                                        const hash = calcSegmentFingerprint(copy);
-                                        const ts = (activeTrack.ext === 'mp4' || activeTrack.ext === 'm4a') ? extractMp4Timescale(copy) : 0;
-                                        if (!CACHE_STATE.active || CACHE_STATE.closing) {
-                                            // 空闲态仅保留最新极小 Init Segment，零正文缓存开销
-                                            activeTrack.initSegment = copy;
-                                            activeTrack.initHash = hash;
-                                            if (ts > 0) activeTrack.timescale = ts;
-                                            activeTrack.initSent = false;
-                                        } else if (!activeTrack.initHash || activeTrack.initHash === hash) {
-                                            activeTrack.initSegment = copy;
-                                            activeTrack.initHash = hash;
-                                            if (ts > 0) activeTrack.timescale = ts;
-                                            if (!activeTrack.initSent) {
-                                                activeTrack.pendingChunks.push(copy);
-                                                activeTrack.pendingBytes += copy.byteLength;
-                                                activeTrack.totalBytes += copy.byteLength;
-                                                activeTrack.initSent = true;
-                                                enqueueTrackFlush(activeTrack, false);
-                                            }
-                                        } else if (activeTrack.mediaBytes < CACHE_SWITCH_RESET_LIMIT) {
-                                            // 起播初期切清晰度：重置该轨并从新 Init Segment 起写
-                                            activeTrack.initSegment = copy;
-                                            activeTrack.initHash = hash;
-                                            if (ts > 0) activeTrack.timescale = ts;
-                                            activeTrack.lastSegSec = -1;
-                                            activeTrack.gapCount = 0;
-                                            activeTrack.gapInfo = '';
-                                            activeTrack.pendingChunks = [copy];
-                                            activeTrack.pendingBytes = copy.byteLength;
-                                            activeTrack.pendingReset = true;
-                                            activeTrack.seq = 0;
-                                            activeTrack.segCount = 0;
-                                            activeTrack.mediaBytes = 0;
-                                            activeTrack.totalBytes = copy.byteLength;
-                                            activeTrack.dedupSet.clear();
-                                            activeTrack.dedupRing = [];
-                                            activeTrack.initSent = true;
-                                            enqueueTrackFlush(activeTrack, true);
-                                        } else {
-                                            // 播放中切换清晰度/编码：自动切出新子轨防止花屏（传入 msInstance 而非 sb）
-                                            activeTrack.switched = true;
-                                            const nextTrack = createCacheTrack(activeTrack.kind, activeTrack.mime, activeTrack.ext, msInstance);
-                                            nextTrack.initSegment = copy;
-                                            nextTrack.initHash = hash;
-                                            if (ts > 0) nextTrack.timescale = ts;
-                                            nextTrack.pendingChunks.push(copy);
-                                            nextTrack.pendingBytes += copy.byteLength;
-                                            nextTrack.totalBytes += copy.byteLength;
-                                            nextTrack.initSent = true;
-                                            activeTrack = nextTrack;
-                                            CACHE_STATE.message = '清晰度已分轨';
-                                            CACHE_STATE.messageType = '';
-                                            enqueueTrackFlush(activeTrack, false);
-                                        }
-                                        scheduleCacheUiUpdate();
-                                    }
-                                } else if (CACHE_STATE.active && !CACHE_STATE.closing) {
-                                    const copy = cloneBufferBytes(data);
-                                    if (copy && copy.byteLength > 0) {
-                                        // 解析 fMP4 tfdt 时间戳，用于拦截启动期续播跳变脏片并检测缺段
-                                        let segSec = -1;
-                                        if ((activeTrack.ext === 'mp4' || activeTrack.ext === 'm4a') && activeTrack.timescale > 0) {
-                                            segSec = extractFmp4TfdtSec(copy, activeTrack.timescale);
-                                        }
-                                        if (segSec >= 0 && Date.now() < CACHE_STATE.seekGuardUntil) {
-                                            if (segSec <= 10) {
-                                                CACHE_STATE.seekGuardStartConfirmed = true;
-                                            } else if (activeTrack.lastSegSec < 10) {
-                                                // 启动期拦截播放器自动记忆进度跳播产生的孤立后半段，强制拉回 0 秒从头补齐
-                                                forceSeekVideosToStart('已拦截续播，正从 00:00 捕捉');
-                                                return origAppend.apply(this, arguments);
-                                            }
-                                        }
-
-                                        const fp = calcSegmentFingerprint(copy);
-                                        if (activeTrack.dedupSet.has(fp)) {
-                                            activeTrack.dedupSkipped++;
-                                        } else {
-                                            activeTrack.dedupSet.add(fp);
-                                            activeTrack.dedupRing.push(fp);
-                                            if (activeTrack.dedupRing.length > CACHE_DEDUP_WINDOW) {
-                                                const oldFp = activeTrack.dedupRing.shift();
-                                                activeTrack.dedupSet.delete(oldFp);
-                                            }
-                                            // 缺段检测：前向跳跃超过 10 秒时立即提醒；若处于极速贴尾模式则自动降级回纯 4X
-                                            if (segSec >= 0) {
-                                                if (activeTrack.lastSegSec >= 0 && (segSec - activeTrack.lastSegSec) > 10) {
-                                                    activeTrack.gapCount++;
-                                                    activeTrack.gapInfo = `${Math.floor(activeTrack.lastSegSec)}s→${Math.floor(segSec)}s`;
-                                                    if (!CACHE_STATE.turboDegraded) {
-                                                        CACHE_STATE.turboDegraded = true;
-                                                        stopTurboAdvance();
-                                                        CACHE_STATE.message = '缺段→4X';
-                                                        CACHE_STATE.messageType = 'err';
-                                                    } else {
-                                                        CACHE_STATE.message = `缺段 ${activeTrack.gapInfo}`;
-                                                        CACHE_STATE.messageType = 'err';
-                                                    }
-                                                }
-                                                if (segSec > activeTrack.lastSegSec) {
-                                                    activeTrack.lastSegSec = segSec;
-                                                }
-                                            }
-                                            // 补上尚未写入的 initSegment
-                                            if (activeTrack.initSegment && !activeTrack.initSent) {
-                                                activeTrack.pendingChunks.push(activeTrack.initSegment);
-                                                activeTrack.pendingBytes += activeTrack.initSegment.byteLength;
-                                                activeTrack.totalBytes += activeTrack.initSegment.byteLength;
-                                                activeTrack.initSent = true;
-                                            }
-                                            activeTrack.pendingChunks.push(copy);
-                                            activeTrack.pendingBytes += copy.byteLength;
-                                            activeTrack.segCount++;
-                                            activeTrack.mediaBytes += copy.byteLength;
-                                            activeTrack.totalBytes += copy.byteLength;
-                                            autoSelectBestCacheTracks();
-                                            enqueueTrackFlush(activeTrack, false);
-                                        }
-                                        scheduleCacheUiUpdate();
-                                    }
-                                }
-                            } catch (e) { }
-                            return origAppend.apply(this, arguments);
-                        };
-                        sb.appendBuffer = exportToPage(markNative(wrappedAppend, 'appendBuffer'));
-                    }
-
-                    if (typeof sb.changeType === 'function') {
-                        const origChangeType = sb.changeType;
-                        const wrappedChangeType = function (newMime) {
-                            try {
-                                const parsed = parseMseMime(newMime);
-                                activeTrack.mime = String(newMime || '');
-                                activeTrack.ext = parsed.ext;
-                                activeTrack.switched = true;
-                            } catch (e) { }
-                            return origChangeType.apply(this, arguments);
-                        };
-                        sb.changeType = exportToPage(markNative(wrappedChangeType, 'changeType'));
-                    }
-                } catch (e) { }
-                return sb;
-            };
-
-            try {
-                proto.addSourceBuffer = exportToPage(markNative(wrappedAddSourceBuffer, 'addSourceBuffer'));
-            } catch (e) {
-                console.warn('MediaHunter: MediaSource.addSourceBuffer hook skipped', e);
+            if (cacheAutoStartPending) {
+                activateCacheAutoStart();
+            } else if (CACHE_STATE.active && !CACHE_STATE.closing && !CACHE_STATE.sessionOpened) {
+                openCacheSessionAndBegin();
             }
 
-            if (typeof originalEndOfStream === 'function') {
-                const wrappedEndOfStream = function () {
+            if (typeof sb.changeType === 'function') {
+                const origChangeType = sb.changeType;
+                const wrappedChangeType = function (newMime) {
                     try {
-                        const self = this;
-                        let matched = false;
-                        CACHE_STATE.tracks.forEach(t => {
-                            if (t.mseRef === self) {
-                                t.ended = true;
-                                matched = true;
-                            }
-                        });
-                        if (matched && CACHE_STATE.active && !CACHE_STATE.closing) {
-                            CACHE_STATE.endedCount++;
-                            flushAllCacheTracks(true);
-                            const withData = CACHE_STATE.tracks.filter(t => t.mediaBytes > 0);
-                            const allEnded = withData.length > 0 && withData.every(t => t.ended);
-                            if (allEnded) {
-                                CACHE_STATE.message = '即将合并...';
-                                CACHE_STATE.messageType = 'ok';
-                                if (CACHE_STATE.autoMergeTimer) clearTimeout(CACHE_STATE.autoMergeTimer);
-                                // 预留 900ms 防抖窗口，等待音视频双轨依次触发 endOfStream
-                                CACHE_STATE.autoMergeTimer = setTimeout(() => {
-                                    CACHE_STATE.autoMergeTimer = null;
-                                    if (CACHE_STATE.active && !CACHE_STATE.closing && CACHE_STATE.cacheId) {
-                                        saveAndMergeCache(true);
-                                    }
-                                }, 900);
-                            } else {
-                                CACHE_STATE.message = '等待另轨完结';
-                                CACHE_STATE.messageType = '';
-                            }
-                            scheduleCacheUiUpdate();
+                        const parsed = parseMseMime(newMime);
+                        const curEntry = TRACKED_SOURCE_BUFFERS.get(sb);
+                        if (curEntry && curEntry.track) {
+                            curEntry.track.mime = String(newMime || '');
+                            curEntry.track.ext = parsed.ext;
+                            curEntry.track.switched = true;
                         }
                     } catch (e) { }
-                    return originalEndOfStream.apply(this, arguments);
+                    return origChangeType.apply(this, arguments);
                 };
-                try {
-                    proto.endOfStream = exportToPage(markNative(wrappedEndOfStream, 'endOfStream'));
-                } catch (e) { }
+                try { sb.changeType = exportToPage(markMethodNative(wrappedChangeType, 'changeType')); } catch (e) { }
+            }
+            return entry;
+        };
+
+        const handleAppendBuffer = (sb, data) => {
+            if (!sb || !data) return;
+            let entry = TRACKED_SOURCE_BUFFERS.get(sb);
+            if (!entry) {
+                // 兜底建轨：即便极极端情况下错过 addSourceBuffer，也能在首个 appendBuffer 立刻接管捕获
+                const probeBytes = cloneBufferBytes(data);
+                const guessed = sniffTrackKindFromBytes(probeBytes);
+                const track = createCacheTrack(guessed.kind, guessed.kind === 'audio' ? `audio/${guessed.ext}` : `video/${guessed.ext}`, guessed.ext, null);
+                entry = { track, mseRef: null };
+                TRACKED_SOURCE_BUFFERS.set(sb, entry);
+                if (cacheAutoStartPending) {
+                    activateCacheAutoStart();
+                } else if (CACHE_STATE.active && !CACHE_STATE.closing && !CACHE_STATE.sessionOpened) {
+                    openCacheSessionAndBegin();
+                }
+            }
+
+            let activeTrack = entry.track;
+            const segKind = detectMseSegmentKind(data, activeTrack.ext);
+            if (segKind === 'init') {
+                const copy = cloneBufferBytes(data);
+                if (copy && copy.byteLength > 0) {
+                    const hash = calcSegmentFingerprint(copy);
+                    if (!CACHE_STATE.active || CACHE_STATE.closing) {
+                        // 空闲态仅保留最新极小 Init Segment，零正文缓存开销
+                        activeTrack.initSegment = copy;
+                        activeTrack.initHash = hash;
+                        activeTrack.initSent = false;
+                    } else if (!activeTrack.initHash || activeTrack.initHash === hash) {
+                        activeTrack.initSegment = copy;
+                        activeTrack.initHash = hash;
+                        if (!activeTrack.initSent) {
+                            activeTrack.pendingChunks.push(copy);
+                            activeTrack.pendingBytes += copy.byteLength;
+                            activeTrack.totalBytes += copy.byteLength;
+                            activeTrack.initSent = true;
+                            enqueueTrackFlush(activeTrack, false);
+                        }
+                    } else if (activeTrack.mediaBytes < CACHE_SWITCH_RESET_LIMIT) {
+                        // 起播初期切清晰度：重置该轨并从新 Init Segment 起写
+                        activeTrack.initSegment = copy;
+                        activeTrack.initHash = hash;
+                        activeTrack.pendingChunks = [copy];
+                        activeTrack.pendingBytes = copy.byteLength;
+                        activeTrack.pendingReset = true;
+                        activeTrack.seq = 0;
+                        activeTrack.segCount = 0;
+                        activeTrack.mediaBytes = 0;
+                        activeTrack.totalBytes = copy.byteLength;
+                        activeTrack.dedupSet.clear();
+                        activeTrack.dedupRing = [];
+                        activeTrack.initSent = true;
+                        enqueueTrackFlush(activeTrack, true);
+                    } else {
+                        // 播放中切换清晰度/编码：自动切出新子轨防止花屏（传入 mseRef 而非 sb）
+                        activeTrack.switched = true;
+                        const nextTrack = createCacheTrack(activeTrack.kind, activeTrack.mime, activeTrack.ext, entry.mseRef);
+                        nextTrack.initSegment = copy;
+                        nextTrack.initHash = hash;
+                        nextTrack.pendingChunks.push(copy);
+                        nextTrack.pendingBytes += copy.byteLength;
+                        nextTrack.totalBytes += copy.byteLength;
+                        nextTrack.initSent = true;
+                        entry.track = nextTrack;
+                        activeTrack = nextTrack;
+                        enqueueTrackFlush(activeTrack, false);
+                    }
+                    scheduleCacheUiUpdate();
+                }
+            } else if (CACHE_STATE.active && !CACHE_STATE.closing) {
+                const copy = cloneBufferBytes(data);
+                if (copy && copy.byteLength > 0) {
+                    const fp = calcSegmentFingerprint(copy);
+                    if (activeTrack.dedupSet.has(fp)) {
+                        activeTrack.dedupSkipped++;
+                    } else {
+                        activeTrack.dedupSet.add(fp);
+                        activeTrack.dedupRing.push(fp);
+                        if (activeTrack.dedupRing.length > CACHE_DEDUP_WINDOW) {
+                            const oldFp = activeTrack.dedupRing.shift();
+                            activeTrack.dedupSet.delete(oldFp);
+                        }
+                        // 缺段检测已下沉至后端 Worker.ps1 v2.6（基于有序成品真实关键帧间隔>15s），避免乱序与长 GOP 误报/误降速
+                        // 补上尚未写入的 initSegment
+                        if (activeTrack.initSegment && !activeTrack.initSent) {
+                            activeTrack.pendingChunks.push(activeTrack.initSegment);
+                            activeTrack.pendingBytes += activeTrack.initSegment.byteLength;
+                            activeTrack.totalBytes += activeTrack.initSegment.byteLength;
+                            activeTrack.initSent = true;
+                        }
+                        activeTrack.pendingChunks.push(copy);
+                        activeTrack.pendingBytes += copy.byteLength;
+                        activeTrack.segCount++;
+                        activeTrack.mediaBytes += copy.byteLength;
+                        activeTrack.totalBytes += copy.byteLength;
+                        autoSelectBestCacheTracks();
+                        enqueueTrackFlush(activeTrack, false);
+                    }
+                    scheduleCacheUiUpdate();
+                }
             }
         };
 
-        msCtors.forEach(hookCtor);
+        const handleEndOfStream = (msInstance) => {
+            let matched = false;
+            CACHE_STATE.tracks.forEach(t => {
+                if (t.mseRef === msInstance) {
+                    t.ended = true;
+                    matched = true;
+                }
+            });
+            if (matched && CACHE_STATE.active && !CACHE_STATE.closing) {
+                CACHE_STATE.endedCount++;
+                flushAllCacheTracks(true);
+                const withData = CACHE_STATE.tracks.filter(t => t.mediaBytes > 0);
+                const allEnded = withData.length > 0 && withData.every(t => t.ended);
+                if (allEnded) {
+                    CACHE_STATE.message = '即将合并...';
+                    CACHE_STATE.messageType = 'ok';
+                    if (CACHE_STATE.autoMergeTimer) clearTimeout(CACHE_STATE.autoMergeTimer);
+                    // 预留 900ms 防抖窗口，等待音视频双轨依次触发 endOfStream
+                    CACHE_STATE.autoMergeTimer = setTimeout(() => {
+                        CACHE_STATE.autoMergeTimer = null;
+                        if (CACHE_STATE.active && !CACHE_STATE.closing && CACHE_STATE.cacheId) {
+                            saveAndMergeCache(true);
+                        }
+                    }, 900);
+                } else {
+                    CACHE_STATE.message = '等待另轨完结';
+                    CACHE_STATE.messageType = '';
+                }
+                scheduleCacheUiUpdate();
+            }
+        };
+
+        EARLY_MSE_HANDLER = {
+            onAddSourceBuffer: handleAddSourceBuffer,
+            onAppendBuffer: handleAppendBuffer,
+            onEndOfStream: handleEndOfStream
+        };
+
+        // 回放脚本顶部抢占阶段捕获到的早期 MSE 调用（零丢失）
+        while (EARLY_MSE_QUEUE.length > 0) {
+            const ev = EARLY_MSE_QUEUE.shift();
+            try {
+                if (ev.type === 'add') handleAddSourceBuffer(ev.ms, ev.sb, ev.mime);
+                else if (ev.type === 'append') handleAppendBuffer(ev.sb, ev.data);
+                else if (ev.type === 'eos') handleEndOfStream(ev.ms);
+            } catch (e) { }
+        }
     }
 
     setupMediaSourceCapture();
@@ -3758,6 +4296,7 @@
 
         const localTrackCount = CACHE_STATE.tracks.length;
         const totalBytes = getTotalCapturedMediaBytes();
+        const shownBytes = CACHE_STATE.diskBytes;
         const phase = CACHE_STATE.phase;
         const isRemoteIdle = (phase === 'idle' && CACHE_STATE.remoteActive);
 
@@ -3774,13 +4313,13 @@
                 txt = `他页 ${formatCacheBytes(CACHE_STATE.remoteBytes)}`;
                 cls = 'ok';
             } else if (phase === 'starting') {
-                txt = totalBytes > 0 ? formatCacheBytes(totalBytes) : '启动中';
-                cls = totalBytes > 0 ? 'ok' : '';
+                txt = shownBytes > 0 ? formatCacheBytes(shownBytes) : '启动中';
+                cls = shownBytes > 0 ? 'ok' : '';
             } else if (phase === 'capturing') {
-                txt = formatCacheBytes(totalBytes);
+                txt = formatCacheBytes(shownBytes);
                 cls = 'ok';
             } else if (phase === 'paused') {
-                txt = `已暂停 ${formatCacheBytes(totalBytes)}`;
+                txt = `已暂停 ${formatCacheBytes(shownBytes)}`;
                 cls = '';
             } else if (localTrackCount > 0) {
                 txt = `${localTrackCount}轨`;
@@ -3793,6 +4332,10 @@
             if (isRemoteIdle) {
                 btnToggle.textContent = '捕捉中';
                 btnToggle.className = 'mh-cache-btn starting';
+                btnToggle.disabled = true;
+            } else if (phase === 'reloading') {
+                btnToggle.textContent = '刷新中';
+                btnToggle.className = 'mh-cache-btn';
                 btnToggle.disabled = true;
             } else if (phase === 'starting') {
                 btnToggle.textContent = '捕获中';
@@ -4315,9 +4858,11 @@
         if (STATE.isPopupOpen) {
             scanDOM();
             hydrateRemoteCacheSession();
+            startRemoteCachePoll();
             syncActiveTasksFromServer();
             scheduleRender();
         } else {
+            stopRemoteCachePoll();
             updateButtonVisibility();
         }
     }
