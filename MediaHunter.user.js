@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         MediaHunter 媒体猎手 (V9.5.2 捕捉态纯粹展示数据量)
+// @name         MediaHunter 媒体猎手 (V9.5.3 热路径零拷贝与预编译优化)
 // @namespace    http://tampermonkey.net/
-// @version      9.5.2
-// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V9.5.2] 移除捕捉期会永久遮挡实时落盘数据量的「已从头捕捉」与「清晰度已分轨」提示赋值（保留底层静默归零与自动分轨防花屏逻辑），仅保留捕捉前「待点播」、错误提示与合并终态提示。
+// @version      9.5.3
+// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V9.5.3] MSE appendBuffer 先零拷贝查重再深拷贝并移除逐片选轨与弹窗关闭态后台刷新；预编译文本提取与分辨率正则；合并重复辅助函数并清理 9 处零读取死变量/字段。
 // @author       yudong2ao & Gemini
 // @match        *://*/*
 // @grant        GM_setClipboard

@@ -1,4 +1,4 @@
-﻿# Server.ps1 v2.10 纯净无跨域 + 任务状态管理 + 原生 StopTask.exe + 缓存流式写盘、统一真实落盘 diskBytes 口径与通知合并刷盘握手 + 跨页卡片快照透传
+﻿# Server.ps1 v2.11 纯净无跨域 + 任务状态管理 + 原生 StopTask.exe + 合并中防 discard 误删 + WinRT/64KB 缓冲复用 + 统一 diskBytes 口径
 # 兼容基线：Windows PowerShell 5.1 / UTF-8 with BOM
 
 $port = 23333
@@ -444,7 +444,7 @@ function Register-MediaHunterProtocol {
 Register-MediaHunterProtocol
 Clear-ExpiredCacheDirs
 
-Write-Host "MediaHunter Server v2.10 is listening on port $port..." -ForegroundColor Green
+Write-Host "MediaHunter Server v2.11 is listening on port $port..." -ForegroundColor Green
 
 while ($listener.IsListening) {
     try {

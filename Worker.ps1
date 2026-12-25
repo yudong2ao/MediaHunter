@@ -1,5 +1,5 @@
 ﻿# Worker.ps1
-# Version: 2.6 Win11 通知中心停止按钮 + AV1/VP9 自动切 MKV + 双轨无损合并 + MSE 缓存 -shortest 尾端对齐、真实关键帧缺段检测与通知合并等待刷盘
+# Version: 2.7 Win11 通知中心停止按钮 + AV1/VP9 自动切 MKV + 双轨无损合并 + MSE 缓存 -shortest/真缺段检测 + 内联 C# 5 fMP4 重排加速
 # 兼容基线：Windows PowerShell 5.1 / UTF-8 with BOM
 
 function Write-AtomicJson {
