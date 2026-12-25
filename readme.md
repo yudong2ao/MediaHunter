@@ -1,6 +1,6 @@
 # 🎯 MediaHunter (媒体猎手)
 
-![Version](https://img.shields.io/badge/Version-Front_v8.6.1_|_Back_v2.2-blue.svg)
+![Version](https://img.shields.io/badge/Version-Front_v9.1.2_|_Back_v2.6-blue.svg)
 ![Platform](https://img.shields.io/badge/Platform-Windows_10%2F11-lightgrey.svg)
 ![Architecture](https://img.shields.io/badge/Architecture-Local_API-success.svg)
 

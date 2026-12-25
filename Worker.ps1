@@ -1,5 +1,5 @@
 ﻿# Worker.ps1
-# Version: 2.2 Win11 通知中心停止按钮 + AV1/VP9 自动切 MKV + 音视频双轨自动无损合并
+# Version: 2.4 Win11 通知中心停止按钮 + AV1/VP9 自动切 MKV + 双轨无损合并 + MSE 缓存合并 + 跨页卡片快照透传
 # 兼容基线：Windows PowerShell 5.1 / UTF-8 with BOM
 
 function Decode-B64String($b64) {
@@ -685,7 +685,7 @@ if (-not (Test-Path -Path $taskDir)) {
     New-Item -ItemType Directory -Path $taskDir -Force -ErrorAction SilentlyContinue | Out-Null
 }
 
-$taskIdPattern = '^mh_(?:dl|live)_[0-9a-f]{8}$'
+$taskIdPattern = '^mh_(?:dl|live|cache)_[0-9a-f]{8}$'
 $taskJsonPath = ""
 $stopFilePath = ""
 
@@ -706,7 +706,7 @@ try {
     $requestedMode = "auto"
     if ($null -ne $task.mode) {
         $m = ([string]$task.mode).Trim().ToLower()
-        if ($m -eq "live" -or $m -eq "vod" -or $m -eq "auto") {
+        if ($m -eq "live" -or $m -eq "vod" -or $m -eq "auto" -or $m -eq "cache_mux") {
             $requestedMode = $m
         }
     }
@@ -720,6 +720,26 @@ try {
     }
 
     $dedupKey = if ($null -ne $task.dedupKey) { [string]$task.dedupKey } else { "" }
+    $pageKey = if ($null -ne $task.pageKey) { [string]$task.pageKey } else { "" }
+    $metaExt = if ($null -ne $task.ext) { [string]$task.ext } else { "" }
+    $metaResolution = if ($null -ne $task.resolution) { [string]$task.resolution } else { "" }
+    $metaDuration = 0.0
+    if ($null -ne $task.duration) {
+        try {
+            $candDur = [double]$task.duration
+            if (-not [double]::IsNaN($candDur) -and -not [double]::IsInfinity($candDur) -and $candDur -gt 0) {
+                $metaDuration = $candDur
+            }
+        } catch {}
+    }
+    $metaIsLive = ($requestedMode -eq "live")
+    if ($null -ne $task.isLive) {
+        try { $metaIsLive = ([bool]$task.isLive) -or ($requestedMode -eq "live") } catch {}
+    }
+    $metaHasAudioPair = $false
+    if ($null -ne $task.hasAudioPair) {
+        try { $metaHasAudioPair = [bool]$task.hasAudioPair } catch {}
+    }
     $title = if ([string]::IsNullOrWhiteSpace($task.title)) { "未命名媒体" } else { [string]$task.title }
     $displayTitle = $title
     $stopActionUri = "mediahunter://stop?taskId=$taskId"
@@ -742,6 +762,162 @@ try {
 
     $taskJsonPath = Join-Path $taskDir "$taskId.json"
     $stopFilePath = Join-Path $taskDir "$taskId.stop"
+
+    # MSE 缓存流合并分支（由 Server.ps1 /cache/finish 异步拉起，零重编码无损合并）
+    if ($requestedMode -eq "cache_mux") {
+        $cacheIdPattern = '^mh_cache_[0-9a-f]{8}$'
+        $trackIdPattern = '^[va]_\d{1,3}$'
+        $cacheId = if ($null -ne $task.cacheId) { ([string]$task.cacheId).Trim() } else { "" }
+        $vId = if ($null -ne $task.videoTrackId) { ([string]$task.videoTrackId).Trim() } else { "" }
+        $aId = if ($null -ne $task.audioTrackId) { ([string]$task.audioTrackId).Trim() } else { "" }
+        $cacheDir = Join-Path $PSScriptRoot ("runtime\cache\" + $cacheId)
+
+        $writeCacheState = {
+            param([string]$Status, [string]$OutFile = "")
+            $snap = [ordered]@{
+                taskId = $taskId
+                dedupKey = $dedupKey
+                title = $displayTitle
+                mode = "cache_mux"
+                status = $Status
+                workerPid = [int]$PID
+                ytdlpPid = 0
+                startedAt = (Get-Date).ToString("o")
+                updatedAt = (Get-Date).ToString("o")
+                elapsedSec = 0
+                progressPercent = 100
+                sizeText = ""
+                speedText = ""
+                bitrateText = ""
+                fragText = ""
+                stopReason = ""
+                outputFile = $OutFile
+            }
+            Write-AtomicJson -TargetPath $taskJsonPath -Data $snap
+        }
+
+        if ($cacheId -notmatch $cacheIdPattern -or -not (Test-Path -LiteralPath $cacheDir)) {
+            & $writeCacheState "failed" ""
+            try { Send-NativeToast -Id $taskId -Texts @("缓存保存失败", $displayTitle) -Icon $iconPath -ExpireHours 6 } catch {}
+            exit 1
+        }
+
+        $findTrackFile = {
+            param([string]$Tid)
+            if ([string]::IsNullOrWhiteSpace($Tid) -or $Tid -notmatch $trackIdPattern) { return "" }
+            $hits = Get-ChildItem -LiteralPath $cacheDir -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.BaseName -eq $Tid -and $_.Length -gt 0 } |
+                Sort-Object Length -Descending
+            if ($hits) { return $hits[0].FullName }
+            return ""
+        }
+
+        $vPath = & $findTrackFile $vId
+        $aPath = & $findTrackFile $aId
+        $targetHome = if (-not [string]::IsNullOrWhiteSpace($confPaths.homeDir)) { $confPaths.homeDir } else { Join-Path $PSScriptRoot "downloads" }
+        if (-not (Test-Path -LiteralPath $targetHome)) {
+            New-Item -ItemType Directory -Path $targetHome -Force -ErrorAction SilentlyContinue | Out-Null
+        }
+
+        $safeBase = ($displayTitle -replace '[\x00-\x1f"''|&<>*:?/\\]', ' ' -replace '\s+', ' ').Trim()
+        if ([string]::IsNullOrWhiteSpace($safeBase)) { $safeBase = "未命名缓存视频" }
+        $stamp = (Get-Date).ToString('yyyyMMdd_HHmmss')
+        $ffmpegExe = Resolve-MediaTool -ToolName "ffmpeg"
+        $ffprobeExe = Resolve-MediaTool -ToolName "ffprobe"
+        $muxOut = ""
+        $muxErr = ""
+
+        try {
+            if (-not [string]::IsNullOrWhiteSpace($vPath) -and -not [string]::IsNullOrWhiteSpace($aPath)) {
+                $candMp4 = Get-UniqueTargetPath -PathCandidate (Join-Path $targetHome "${safeBase}_${stamp}.mp4")
+                $e1 = & $ffmpegExe -y -v error -i $vPath -i $aPath -map 0:v:0 -map 1:a:0 -sn -dn -c copy -movflags +faststart $candMp4 2>&1
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $candMp4) -and (Get-Item -LiteralPath $candMp4).Length -gt 0) {
+                    $muxOut = $candMp4
+                } else {
+                    Remove-Item -LiteralPath $candMp4 -Force -ErrorAction SilentlyContinue
+                    $candMkv = Get-UniqueTargetPath -PathCandidate (Join-Path $targetHome "${safeBase}_${stamp}.mkv")
+                    $e2 = & $ffmpegExe -y -v error -i $vPath -i $aPath -map 0:v:0 -map 1:a:0 -sn -dn -c copy $candMkv 2>&1
+                    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $candMkv) -and (Get-Item -LiteralPath $candMkv).Length -gt 0) {
+                        $muxOut = $candMkv
+                    } else {
+                        Remove-Item -LiteralPath $candMkv -Force -ErrorAction SilentlyContinue
+                        $muxErr = (($e1 | Out-String).Trim()) + " | " + (($e2 | Out-String).Trim())
+                    }
+                }
+            } elseif (-not [string]::IsNullOrWhiteSpace($vPath)) {
+                $srcExt = ([System.IO.Path]::GetExtension($vPath)).ToLower()
+                $outExt = if ($srcExt -eq ".webm") { ".webm" } else { ".mp4" }
+                $candOut = Get-UniqueTargetPath -PathCandidate (Join-Path $targetHome "${safeBase}_${stamp}${outExt}")
+                $e1 = if ($outExt -eq ".mp4") {
+                    & $ffmpegExe -y -v error -i $vPath -map 0:v:0 -sn -dn -c copy -movflags +faststart $candOut 2>&1
+                } else {
+                    & $ffmpegExe -y -v error -i $vPath -map 0:v:0 -sn -dn -c copy $candOut 2>&1
+                }
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $candOut) -and (Get-Item -LiteralPath $candOut).Length -gt 0) {
+                    $muxOut = $candOut
+                } else {
+                    Remove-Item -LiteralPath $candOut -Force -ErrorAction SilentlyContinue
+                    $candMkv = Get-UniqueTargetPath -PathCandidate (Join-Path $targetHome "${safeBase}_${stamp}.mkv")
+                    $e2 = & $ffmpegExe -y -v error -i $vPath -map 0:v:0 -sn -dn -c copy $candMkv 2>&1
+                    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $candMkv) -and (Get-Item -LiteralPath $candMkv).Length -gt 0) {
+                        $muxOut = $candMkv
+                    } else {
+                        Remove-Item -LiteralPath $candMkv -Force -ErrorAction SilentlyContinue
+                        $muxErr = (($e1 | Out-String).Trim()) + " | " + (($e2 | Out-String).Trim())
+                    }
+                }
+            } elseif (-not [string]::IsNullOrWhiteSpace($aPath)) {
+                $srcExt = ([System.IO.Path]::GetExtension($aPath)).ToLower()
+                $outExt = if ($srcExt -eq ".webm" -or $srcExt -eq ".ogg") { $srcExt } else { ".m4a" }
+                $candOut = Get-UniqueTargetPath -PathCandidate (Join-Path $targetHome "${safeBase}_${stamp}${outExt}")
+                $e1 = & $ffmpegExe -y -v error -i $aPath -map 0:a:0 -sn -dn -c copy $candOut 2>&1
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $candOut) -and (Get-Item -LiteralPath $candOut).Length -gt 0) {
+                    $muxOut = $candOut
+                } else {
+                    Remove-Item -LiteralPath $candOut -Force -ErrorAction SilentlyContinue
+                    $candMka = Get-UniqueTargetPath -PathCandidate (Join-Path $targetHome "${safeBase}_${stamp}.mkv")
+                    $e2 = & $ffmpegExe -y -v error -i $aPath -map 0:a:0 -sn -dn -c copy $candMka 2>&1
+                    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $candMka) -and (Get-Item -LiteralPath $candMka).Length -gt 0) {
+                        $muxOut = $candMka
+                    } else {
+                        Remove-Item -LiteralPath $candMka -Force -ErrorAction SilentlyContinue
+                        $muxErr = (($e1 | Out-String).Trim()) + " | " + (($e2 | Out-String).Trim())
+                    }
+                }
+            } else {
+                $muxErr = "未找到有效缓存轨道文件 (v=$vId, a=$aId)"
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace($muxOut)) {
+                $types = @(& $ffprobeExe -v error -show_entries stream=codec_type -of csv=p=0 $muxOut 2>$null | ForEach-Object { ([string]$_).Trim().ToLower() } | Where-Object { -not [string]::IsNullOrEmpty($_) })
+                $needV = -not [string]::IsNullOrWhiteSpace($vPath)
+                $needA = -not [string]::IsNullOrWhiteSpace($aPath)
+                if ($LASTEXITCODE -ne 0 -or ($needV -and ($types -notcontains "video")) -or ($needA -and ($types -notcontains "audio"))) {
+                    $muxErr = "流校验失败: streams=$($types -join ',')"
+                    Remove-Item -LiteralPath $muxOut -Force -ErrorAction SilentlyContinue
+                    $muxOut = ""
+                }
+            }
+        } catch {
+            $muxErr = $_.Exception.Message
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($muxOut)) {
+            Remove-Item -LiteralPath $cacheDir -Recurse -Force -ErrorAction SilentlyContinue
+            & $writeCacheState "completed" $muxOut
+            try { Send-NativeToast -Id $taskId -Texts @("缓存已保存", $displayTitle) -Icon $iconPath -ExpireHours 6 } catch {}
+        } else {
+            $logDir = Join-Path $PSScriptRoot "logs"
+            if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir -Force -ErrorAction SilentlyContinue | Out-Null }
+            $logFile = Join-Path $logDir "yt-dlp_error_$((Get-Date).ToString('yyyyMMdd_HHmmss'))_$taskId.log"
+            $logText = "=== MSE 缓存合并异常日志 [$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))] ===`r`n缓存ID: $cacheId`r`n视频轨: $vPath`r`n音轨: $aPath`r`n错误: $muxErr`r`n"
+            try { [System.IO.File]::WriteAllText($logFile, $logText, (New-Object System.Text.UTF8Encoding($true))) } catch {}
+            Remove-Item -LiteralPath $cacheDir -Recurse -Force -ErrorAction SilentlyContinue
+            & $writeCacheState "failed" ""
+            try { Send-NativeToast -Id $taskId -Texts @("缓存保存失败", $displayTitle) -Icon $iconPath -ExpireHours 6 } catch {}
+        }
+        exit
+    }
 
     # 按模式追加白名单参数（后置覆盖 yt-dlp.conf 中不适合直播的默认值；实测 yt-dlp 不支持 --no-limit-rate 与 0）
     $extraArgs = @("--progress-delta 1", '--downloader-args "ffmpeg:-stats_period 1"')
@@ -785,8 +961,14 @@ try {
         $snap = [ordered]@{
             taskId = $taskId
             dedupKey = $dedupKey
+            pageKey = $pageKey
             title = $displayTitle
             mode = $modeStr
+            ext = $metaExt
+            resolution = $metaResolution
+            duration = $metaDuration
+            isLive = ($global:isLiveMode -or $metaIsLive)
+            hasAudioPair = $metaHasAudioPair
             status = $global:taskStatus
             workerPid = [int]$PID
             ytdlpPid = [int]$global:ytdlpPid

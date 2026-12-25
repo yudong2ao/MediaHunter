@@ -1,12 +1,17 @@
 // ==UserScript==
-// @name         MediaHunter 媒体猎手 (V8.7.2 通用分轨合并与分辨率优先)
+// @name         MediaHunter 媒体猎手 (V9.1.2 极速缓存捕捉与跨页任务回填)
 // @namespace    http://tampermonkey.net/
-// @version      8.7.2
-// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V8.7.2] 扩展音视频分轨自动配对至 Reddit DASH/YouTube/通用分离流；直播清晰度严格优先显示真实分辨率，无分辨率时再回退档位标识；优化双轨合并对非 MP4 编码的 MKV 自动兜底。
+// @version      9.1.2
+// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V9.1.2] 通用 MSE 缓存捕捉（当前页刷新 + 极速贴尾推进 + 最小化三重保活 + closing 锁 + 跨页感知）；标题栏右侧 1px 竖分割线进度区；keyed DOM 复用防点击吞键；同页面任务按 pageKey 即时回填置顶与原地转正（含 SPA 竞态三重校验与 bfcache 恢复）；移除置顶区底部分割线并统一卡片间距为 8px。
 // @author       yudong2ao & Gemini
 // @match        *://*/*
 // @grant        GM_setClipboard
 // @grant        GM_xmlhttpRequest
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        GM_deleteValue
+// @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
 // @grant        unsafeWindow
 // @connect      *
 // @run-at       document-start
@@ -207,19 +212,32 @@
         #mh-float-btn:hover { transform: translateY(-2px); }
         .mh-logo-icon { display: flex; align-items: center; justify-content: center; margin-right: 4px !important; width: 14px !important; height: 14px !important; }
         #mh-float-btn span { font-size: 12px !important; font-weight: 500 !important; letter-spacing: 0.5px !important; line-height: 1 !important; color: #fff !important; margin: 0 !important; padding: 0 !important; }
-        #mh-popup { position: absolute; bottom: 0; right: 0; width: 296px; max-height: 293px; background: rgba(255, 255, 255, 1); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.15); display: none; flex-direction: column; overflow: hidden; }
+        #mh-popup { position: absolute; bottom: 0; right: 0; width: 296px; max-height: 327px; background: rgba(255, 255, 255, 1); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.15); display: none; flex-direction: column; overflow: hidden; }
         #mh-header { background: rgba(45, 33, 183, 1); height: 36px; padding: 0 12px; display: flex; justify-content: space-between; align-items: center; flex-shrink: 0; }
         #mh-header h3 { margin: 0 !important; padding: 0 !important; width: 136.38px; height: 18px; font-size: 13px !important; font-weight: 400 !important; letter-spacing: 0px !important; line-height: 17.84px !important; color: rgba(255, 255, 255, 1) !important; text-align: left !important; vertical-align: middle !important; white-space: nowrap !important; }
         #mh-close-btn { display: flex; align-items: center; justify-content: center; cursor: pointer; width: 16px !important; height: 16px !important; opacity: 0.8 !important; }
         #mh-close-btn:hover { opacity: 1 !important; }
-        #mh-content { max-height: 257px; overflow-x: hidden; overflow-y: auto; padding: 10px; }
-        #mh-content::-webkit-scrollbar { width: 4px; }
-        #mh-content::-webkit-scrollbar-thumb { background: #d1d1d1; border-radius: 2px; }
-        .mh-card { width: 100%; height: 61px; margin-bottom: 8px; opacity: 1; border-radius: 6px; background: rgba(248, 249, 250, 1); display: flex; flex-direction: column; }
+        #mh-pinned-content { flex-shrink: 0; padding: 10px 10px 8px; max-height: 140px; overflow-y: auto; display: none; background: #fff; }
+        #mh-pinned-content .mh-card { margin-bottom: 8px; }
+        #mh-pinned-content .mh-card:last-child { margin-bottom: 0; }
+        #mh-content { flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; padding: 10px; }
+        #mh-content.has-pinned { padding-top: 0; }
+        #mh-content::-webkit-scrollbar, #mh-pinned-content::-webkit-scrollbar { width: 4px; }
+        #mh-content::-webkit-scrollbar-thumb, #mh-pinned-content::-webkit-scrollbar-thumb { background: #d1d1d1; border-radius: 2px; }
+        .mh-card { width: 100%; margin-bottom: 8px; opacity: 1; border-radius: 6px; background: rgba(248, 249, 250, 1); display: flex; flex-direction: column; overflow: hidden; }
         .mh-card:last-child { margin-bottom: 0; }
-        .mh-card-top { width: 100%; height: 26px; border-radius: 6px 6px 0px 0px; background: rgba(236, 238, 242, 1); display: flex; align-items: center; padding: 0 10px; }
-        .mh-card-icon { display: flex; align-items: center; justify-content: center; margin: 0 6px 0 0 !important; flex-shrink: 0 !important; width: 14px !important; height: 14px !important; }
-        .mh-card-title { font-size: 12px !important; color: #000 !important; white-space: nowrap !important; overflow: hidden !important; text-overflow: ellipsis !important; line-height: 1.5 !important; margin: 0 !important; padding: 0 !important; font-weight: normal !important; }
+        .mh-card-top { width: 100%; height: 26px; border-radius: 6px 6px 0px 0px; background: rgba(236, 238, 242, 1); display: flex; align-items: center; gap: 6px; padding: 0 10px; }
+        .mh-card-task-tag { flex: 0 0 auto; height: 14px; padding-left: 8px; margin-left: 2px; border-left: 1px solid rgba(0, 0, 0, 0.14); color: rgba(45, 33, 183, 0.82); font-size: 11px; font-weight: 500; line-height: 1; font-variant-numeric: tabular-nums; display: inline-flex; align-items: center; justify-content: center; gap: 4px; white-space: nowrap; animation: mh-task-tag-in 0.24s cubic-bezier(0.22, 1, 0.36, 1); }
+        .mh-card-task-tag.live { color: #c92a2a; }
+        .mh-task-live-dot { width: 5px; height: 5px; border-radius: 50%; background: #e03131; flex-shrink: 0; animation: mh-live-dot-pulse 1.4s ease-in-out infinite; }
+        @keyframes mh-live-dot-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+        @keyframes mh-task-tag-in { from { opacity: 0; transform: translateX(6px); } to { opacity: 1; transform: translateX(0); } }
+        .mh-empty-box { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 26px 14px; text-align: center; background: #f8f9fa; border: 1px dashed #dee2e6; border-radius: 6px; }
+        .mh-empty-icon { width: 28px; height: 28px; color: rgba(45, 33, 183, 0.55); display: flex; align-items: center; justify-content: center; }
+        .mh-empty-title { font-size: 12px !important; font-weight: 500 !important; color: #343a40 !important; line-height: 1.4 !important; }
+        .mh-empty-sub { font-size: 11px !important; color: #868e96 !important; line-height: 1.4 !important; }
+        .mh-card-icon { display: flex; align-items: center; justify-content: center; gap: 3px; margin: 0 !important; flex-shrink: 0 !important; min-width: 14px !important; width: auto !important; height: 14px !important; }
+        .mh-card-title { flex: 1 1 auto !important; min-width: 0 !important; font-size: 12px !important; color: #000 !important; white-space: nowrap !important; overflow: hidden !important; text-overflow: ellipsis !important; line-height: 1.5 !important; margin: 0 !important; padding: 0 !important; font-weight: normal !important; }
         .mh-card-bottom { display: flex; justify-content: space-between; align-items: center; height: 35px; padding: 0 10px; }
         .mh-info-group { display: flex; gap: 8px; align-items: center; margin: 0 !important; padding: 0 !important; }
         .mh-tag-dur { width: 51px !important; height: 20px !important; opacity: 1 !important; background: rgba(128, 128, 128, 1) !important; color: white !important; border-radius: 4px !important; font-size: 11px !important; font-variant-numeric: tabular-nums !important; display: flex !important; justify-content: center !important; align-items: center !important; line-height: 1 !important; padding: 0 !important; margin: 0 !important; font-weight: normal !important; }
@@ -228,6 +246,7 @@
         .mh-actions { display: flex; gap: 6px; margin: 0 !important; padding: 0 !important; }
         .mh-btn { outline: none !important; box-shadow: none !important; width: 42px !important; height: 20px !important; border: none !important; border-radius: 4px !important; font-size: 11px !important; cursor: pointer !important; display: flex !important; justify-content: center !important; align-items: center !important; padding: 0 !important; margin: 0 !important; font-family: inherit !important; font-weight: 500 !important; transition: all 0.2s ease !important; line-height: 1 !important; }
         .mh-btn:focus, .mh-btn:active { outline: none !important; box-shadow: none !important; }
+        .mh-btn:disabled { opacity: 0.45 !important; cursor: not-allowed !important; }
         .mh-btn-copy { background: #e9ecef !important; color: #495057 !important; width: 36px !important;}
         .mh-btn-copy:hover { background: #dee2e6 !important; }
         .mh-btn-ytdlp { background: rgba(45, 33, 183, 0.8) !important; color: white !important; }
@@ -237,6 +256,23 @@
         .mh-fold-toggle:focus, .mh-fold-toggle:active { outline: none !important; box-shadow: none !important; }
         .mh-fold-arrow { display: flex !important; align-items: center !important; justify-content: center !important; width: 10px !important; height: 10px !important; transition: transform 0.2s ease !important; }
         .mh-fold-arrow.expanded { transform: rotate(180deg) !important; }
+        #mh-cache-bar { flex-shrink: 0; height: 34px; padding: 0 8px 0 10px; border-top: 1px solid #eceef2; background: #f8f9fa; display: flex; align-items: center; justify-content: space-between; gap: 6px; user-select: none; }
+        #mh-cache-bar-info { display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; height: 100%; }
+        .mh-cache-bar-title { font-size: 11px !important; font-weight: 500 !important; color: #343a40 !important; display: flex; align-items: center; gap: 5px; line-height: 1 !important; white-space: nowrap !important; }
+        .mh-cache-dot { width: 6px; height: 6px; border-radius: 50%; background: #adb5bd; display: inline-block; flex-shrink: 0; }
+        .mh-cache-dot.active { background: #e03131; }
+        .mh-cache-dot.ready { background: rgba(45, 33, 183, 0.85); }
+        .mh-cache-bar-meta { font-size: 11px !important; color: #6c757d !important; font-variant-numeric: tabular-nums !important; line-height: 1 !important; white-space: nowrap !important; overflow: hidden; text-overflow: ellipsis; }
+        .mh-cache-bar-meta.err { color: #e03131 !important; }
+        .mh-cache-bar-meta.ok { color: #2b8a3e !important; }
+        .mh-cache-bar-btns { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+        .mh-cache-btn { flex: 0 0 auto; min-width: 40px; height: 22px !important; border: none !important; border-radius: 4px !important; font-size: 11px !important; font-weight: 500 !important; font-family: inherit !important; cursor: pointer !important; background: #e9ecef !important; color: #343a40 !important; padding: 0 7px !important; line-height: 1 !important; white-space: nowrap !important; }
+        .mh-cache-btn:hover { background: #dee2e6 !important; }
+        .mh-cache-btn.primary { background: rgba(45, 33, 183, 0.88) !important; color: #fff !important; }
+        .mh-cache-btn.primary:hover { filter: brightness(1.15) !important; }
+        .mh-cache-btn.rec { background: #e03131 !important; color: #fff !important; }
+        .mh-cache-btn.starting { background: #f08c00 !important; color: #fff !important; }
+        .mh-cache-btn:disabled { opacity: 0.45 !important; cursor: not-allowed !important; }
     `;
 
     const EXT_MAP = new Map([
@@ -798,6 +834,57 @@
         return null;
     }
 
+    // 跨标签页稳定匹配用：仅剥离明确无语义的易变签名/过期/追踪参数，保留 id/vid/p/itag 等业务参数
+    const VOLATILE_QUERY_PARAMS = new Set([
+        'sign', 'sig', 'signature', 'lsig', 'auth_key', 'token', 'access_token',
+        'expires', 'expire', 'deadline', 'trid', 'oi', 'os', 'og', 'upsig', 'uparams',
+        'wssecret', 'wsabstime', 'wstime', 'txsecret', 'txtime', 'volcsecret', 'volctime',
+        'hdnts', 'hdnea', 'policy', 'key-pair-id', 'pot', 'rn', 'rbuf', 'range', 'nonce',
+        'x-oss-signature', 'x-oss-expires', 'x-oss-access-key-id', 'x-oss-security-token',
+        'q-signature', 'q-sign-time', 'q-key-time', 'q-header-list', 'q-url-param-list', 'q-ak',
+        'spm_id_from', 'vd_source', 'from_source', 'from_spmid', 'seid', 'search_id',
+        'trackid', 'launch_id', 'live_from', 'session_id', 'visit_id',
+        'share_source', 'share_medium', 'share_plat', 'share_session_id', 'share_tag', 'share_times',
+        'bbid', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
+        'fbclid', 'gclid', 'si', 'feature'
+    ]);
+
+    // 归一化当前播放页 URL（剥离 #hash、尾斜杠与追踪/签名参数，保留分 P 号与房间号）
+    function getNormalizedPageKey(rawUrl) {
+        if (!rawUrl) return '';
+        try {
+            const urlObj = new URL(rawUrl, document.baseURI);
+            const h = urlObj.hostname.toLowerCase();
+            const p = urlObj.pathname;
+            if (h === 'live.bilibili.com') {
+                const m = p.match(/^\/(\d+)(?:\/|$)/);
+                if (m) return `bilipage:live:${m[1]}`;
+            }
+            if (h === 'www.bilibili.com' || h === 'bilibili.com' || h === 'm.bilibili.com') {
+                const m = p.match(/^\/video\/(BV[0-9A-Za-z]+|av\d+)(?:\/|$)/i);
+                if (m) {
+                    const part = urlObj.searchParams.get('p') || '1';
+                    return `bilipage:vod:${m[1].toLowerCase()}:${part}`;
+                }
+            }
+            if (urlObj.protocol === 'http:' || urlObj.protocol === 'https:') {
+                const cleanPath = p.length > 1 ? p.replace(/\/+$/, '') : p;
+                const kept = [];
+                urlObj.searchParams.forEach((val, key) => {
+                    if (!VOLATILE_QUERY_PARAMS.has(key.toLowerCase())) {
+                        kept.push([key, val]);
+                    }
+                });
+                kept.sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : (a[1] > b[1] ? 1 : 0)) : (a[0] < b[0] ? -1 : 1)));
+                const qs = kept.length > 0
+                    ? '?' + kept.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')
+                    : '';
+                return `//${urlObj.host.toLowerCase()}${cleanPath}${qs}`;
+            }
+        } catch (e) { }
+        return String(rawUrl).split('#')[0];
+    }
+
     function getMediaDedupKey(url, parsedUrl = null) {
         if (!url) return '';
         try {
@@ -823,6 +910,37 @@
                 if (m) return `bililive:${m[1].toLowerCase()}`;
             }
 
+            // B 站点播 .m4s 分轨跨 CDN 节点与签名去重（完整保留 cid 与清晰度/音轨编号）
+            if (h.includes('bilivideo.com') || h.includes('bilivideo.cn') || (h.includes('akamaized.net') && p.includes('/upgcxcode/'))) {
+                const m = p.match(/\/([a-z0-9_]+-\d+-\d+\.m4s)(?:[?#]|$)/i);
+                if (m) return `bilivod:${m[1].toLowerCase()}`;
+            }
+
+            // B 站网页 PAGE 去重（忽略追踪参数与尾斜杠，严格保留分 P 号与直播房间号）
+            if (h === 'live.bilibili.com') {
+                const m = p.match(/^\/(\d+)(?:\/|$)/);
+                if (m) return `bilipage:live:${m[1]}`;
+            }
+            if (h === 'www.bilibili.com' || h === 'bilibili.com' || h === 'm.bilibili.com') {
+                const m = p.match(/^\/video\/(BV[0-9A-Za-z]+|av\d+)(?:\/|$)/i);
+                if (m) {
+                    const part = urlObj.searchParams.get('p') || '1';
+                    return `bilipage:vod:${m[1].toLowerCase()}:${part}`;
+                }
+            }
+
+            // YouTube videoplayback 跨节点与签名去重（保留视频 id 与 itag）
+            if (h.endsWith('googlevideo.com') && p === '/videoplayback') {
+                const vid = urlObj.searchParams.get('id') || '';
+                const itag = urlObj.searchParams.get('itag') || '';
+                if (vid && itag) return `ytvod:${vid}:${itag}`;
+            }
+
+            // Reddit DASH 分轨剥离签名参数
+            if (h === 'v.redd.it' && /\/DASH_/i.test(p)) {
+                return `redditdash:${p.toLowerCase()}`;
+            }
+
             // AcFun / 快手云直播多节点去重
             if (h.includes('etoote.com')) {
                 const m = p.match(/\/livecloud\/([^/?#]+\.(?:flv|m3u8))/i);
@@ -835,9 +953,19 @@
                 if (m) return `douyinlive:${m[1].toLowerCase()}`;
             }
 
-            // 对常规 http/https 媒体忽略协议差异，避免 Mixed-Content 自动升级后同一资源重复出现
+            // 通用 HTTP/HTTPS：忽略协议差异，白名单剥离易变签名与追踪参数并对剩余参数排序
             if (urlObj.protocol === 'http:' || urlObj.protocol === 'https:') {
-                return `//${urlObj.host}${urlObj.pathname}${urlObj.search}`;
+                const kept = [];
+                urlObj.searchParams.forEach((val, key) => {
+                    if (!VOLATILE_QUERY_PARAMS.has(key.toLowerCase())) {
+                        kept.push([key, val]);
+                    }
+                });
+                kept.sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : (a[1] > b[1] ? 1 : 0)) : (a[0] < b[0] ? -1 : 1)));
+                const qs = kept.length > 0
+                    ? '?' + kept.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')
+                    : '';
+                return `//${urlObj.host}${urlObj.pathname}${qs}`;
             }
         } catch (e) { }
         return url;
@@ -1197,10 +1325,32 @@
 
         const dedupKey = getMediaDedupKey(media.url);
         media._dedupKey = dedupKey;
-        const existingIndex = STATE.mediaList.findIndex(m => (m._dedupKey || getMediaDedupKey(m.url)) === dedupKey);
+        let existingIndex = STATE.mediaList.findIndex(m => (m._dedupKey || getMediaDedupKey(m.url)) === dedupKey);
+        // 若精确 dedupKey 未命中（如随机路径小站），仅在同页面存在唯一匹配的未转正回填卡时融合转正
+        if (existingIndex === -1 && !media._isRestoredTask) {
+            const curPageKey = getNormalizedPageKey(window.location.href);
+            const candMatches = [];
+            STATE.mediaList.forEach((item, idx) => {
+                if (!item || !item._isRestoredTask) return;
+                if (item._pageKey && curPageKey && item._pageKey !== curPageKey) return;
+                if (Boolean(item.isPageUrl) !== Boolean(media.isPageUrl)) return;
+                if (item.isPageUrl && media.isPageUrl) {
+                    candMatches.push(idx);
+                    return;
+                }
+                if (Boolean(item.isLive) !== Boolean(media.isLive)) return;
+                if (item.ext && media.ext && item.ext.toLowerCase() !== media.ext.toLowerCase()) return;
+                const itemRes = (item.resolution && item.resolution !== '--') ? item.resolution : '';
+                const mediaRes = (media.width > 0 && media.height > 0) ? getResolution(media.width, media.height) : (media.resolution || '');
+                if (itemRes && mediaRes && itemRes !== mediaRes) return;
+                if (!media.isLive && item.duration > 0 && media.duration > 0 && Math.abs(item.duration - media.duration) > 3) return;
+                candMatches.push(idx);
+            });
+            if (candMatches.length === 1) existingIndex = candMatches[0];
+        }
 
         const checkShouldDrop = (m) => {
-            if (m.isPageUrl || m.isLive) return false;
+            if (m._isRestoredTask || m.isPageUrl || m.isLive) return false;
 
             const hasDuration = m.duration && m.duration > 0;
 
@@ -1225,6 +1375,29 @@
 
         if (existingIndex !== -1) {
             const existing = STATE.mediaList[existingIndex];
+
+            // 若既存卡片是同页面提前回填的占位卡，直接原地融合为本页嗅探到的真实资源（转正，不重复显示）
+            if (existing._isRestoredTask && !media._isRestoredTask) {
+                STATE.sniffedUrls.add(media.url);
+                STATE.mediaList[existingIndex] = {
+                    ...existing,
+                    ...media,
+                    id: existing.id,
+                    title: (media.title && media.title !== '未知媒体资源') ? media.title : existing.title,
+                    _dedupKey: media._dedupKey || existing._dedupKey,
+                    _isRestoredTask: false,
+                    _hasAudioPair: false,
+                    _activeTaskId: existing._activeTaskId,
+                    _taskStatus: existing._taskStatus,
+                    _taskProgress: existing._taskProgress,
+                    _taskElapsedSec: existing._taskElapsedSec,
+                    _taskStartAt: existing._taskStartAt,
+                    _pageKey: existing._pageKey
+                };
+                updateButtonVisibility();
+                scheduleRender();
+                return;
+            }
 
             if (existing.isPageUrl && !media.isPageUrl) {
                 return;
@@ -1367,6 +1540,12 @@
         if (checkShouldDrop(media)) return;
 
         STATE.mediaList.push(media);
+        // 新嗅探资源入列后立即对照本地活跃任务缓存认领（解决复制标签页时弹窗先开、异步资源后到）
+        if (claimActiveTaskForMedia(media)) {
+            ensureTaskPolling();
+        } else if (IS_TOP && (STATE.isPopupOpen || STATE.mediaList.length === 1)) {
+            syncActiveTasksFromServer(false);
+        }
         updateButtonVisibility();
         scheduleRender();
     }
@@ -2202,6 +2381,1443 @@
 
     setupNetworkSniffing();
 
+    // ==================== 通用 MSE 媒体缓存捕捉模块（V9.0.2 默认极速 + 最小化三重保活） ====================
+    const CACHE_API_BASE = 'http://127.0.0.1:23333';
+    const CACHE_FLUSH_BYTES = 2 * 1024 * 1024; // 每轨满 2MB 立即刷盘
+    const CACHE_FLUSH_INTERVAL_MS = 2000;      // 或每 2 秒定时刷盘
+    const CACHE_DEDUP_WINDOW = 512;            // 每轨指纹去重滑动窗口
+    const CACHE_SWITCH_RESET_LIMIT = 512 * 1024; // 小于 512KB 时切清晰度直接重置该轨
+    const CACHE_GLOBAL_KEY = 'mh_global_cache_sessions';
+    const CACHE_AUTOSTART_SESSION_KEY = 'mh_cache_autostart';
+    const CACHE_TURBO_INTERVAL_MS = 700;
+    const CACHE_TURBO_COOLDOWN_MS = 1100;
+    const CACHE_TURBO_TRIGGER_AHEAD_SEC = 8;
+    const CACHE_TURBO_KEEP_OVERLAP_SEC = 3;
+    const CACHE_BASE_PLAYBACK_RATE = 4;
+    const CACHE_TAB_ID = 'tab_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+
+    function getCachePageKey(rawUrl) {
+        try {
+            const u = new URL(rawUrl || window.location.href);
+            return `${u.origin}${u.pathname}${u.search}`;
+        } catch (e) {
+            return String(rawUrl || window.location.href).split('#')[0];
+        }
+    }
+
+    // 严格查找包含 curTime 的连续已缓冲区间，绝不跨越空洞跳到远端区间
+    function findContainingBufferedRange(buffered, curTime) {
+        if (!buffered || typeof buffered.length !== 'number' || !isFinite(curTime)) return null;
+        for (let i = 0; i < buffered.length; i++) {
+            const start = buffered.start(i);
+            const end = buffered.end(i);
+            if (isFinite(start) && isFinite(end) && curTime >= (start - 0.5) && curTime <= (end + 0.5)) {
+                return { start, end };
+            }
+        }
+        return null;
+    }
+
+    const CACHE_PAGE_KEY = getCachePageKey(window.location.href);
+
+    const CACHE_STATE = {
+        phase: 'idle',       // 'idle' | 'starting' | 'capturing' | 'paused'
+        active: false,
+        closing: false,
+        internalPausing: false,
+        remoteActive: false,
+        remoteBytes: 0,
+        remotePhase: '',
+        cacheId: '',
+        sessionOpened: false,
+        openingPromise: null,
+        serverUnreachable: false,
+        tracks: [],          // 所有检测到的 MSE 轨道（含子轨）
+        selectedVideoId: '',
+        selectedAudioId: '',
+        trackSeqCounter: { v: 0, a: 0 },
+        playbackRate: CACHE_BASE_PLAYBACK_RATE,
+        turboDegraded: false,
+        lastTurboAdvanceAt: 0,
+        lastAutoResumeAt: 0,
+        message: '',
+        messageType: '',     // '' | 'err' | 'ok'
+        endedCount: 0,
+        autoMergeTimer: null,
+        seekGuardUntil: 0,
+        seekGuardTimer: null,
+        seekGuardStartConfirmed: false,
+        flushTimer: null,
+        progressTimer: null,
+        turboTimer: null,
+        detectTimer: null,
+        phaseTimer: null,
+        keepAliveCtx: null,
+        keepAliveOsc: null,
+        uploadChain: Promise.resolve(),
+        uiDirtyTimer: null
+    };
+
+    // 读取刷新重捕一次性标记
+    let cacheAutoStartPending = false;
+    if (IS_TOP) {
+        try {
+            if (window.sessionStorage.getItem(CACHE_AUTOSTART_SESSION_KEY) === '1') {
+                cacheAutoStartPending = true;
+                window.sessionStorage.removeItem(CACHE_AUTOSTART_SESSION_KEY);
+                CACHE_STATE.active = true;
+                CACHE_STATE.phase = 'starting';
+            }
+        } catch (e) { }
+    }
+
+    function readGlobalCacheSessions() {
+        if (typeof GM_getValue !== 'function') return {};
+        try {
+            const obj = GM_getValue(CACHE_GLOBAL_KEY, {});
+            return (obj && typeof obj === 'object') ? obj : {};
+        } catch (e) {
+            return {};
+        }
+    }
+
+    function upsertGlobalCacheSession(info) {
+        if (!CACHE_PAGE_KEY || typeof GM_setValue !== 'function') return;
+        try {
+            const map = readGlobalCacheSessions();
+            map[CACHE_PAGE_KEY] = Object.assign({
+                tabId: CACHE_TAB_ID,
+                updatedAt: Date.now()
+            }, info);
+            GM_setValue(CACHE_GLOBAL_KEY, map);
+        } catch (e) { }
+    }
+
+    function removeGlobalCacheSession(onlyIfOwner = true) {
+        if (!CACHE_PAGE_KEY || typeof GM_setValue !== 'function') return;
+        try {
+            const map = readGlobalCacheSessions();
+            const existing = map[CACHE_PAGE_KEY];
+            if (!existing) return;
+            if (onlyIfOwner && existing.tabId && existing.tabId !== CACHE_TAB_ID) return;
+            delete map[CACHE_PAGE_KEY];
+            GM_setValue(CACHE_GLOBAL_KEY, map);
+        } catch (e) { }
+    }
+
+    // 跨标签页感知：用户复制标签页时提示本 URL 正在捕捉，防止重复启动
+    function hydrateRemoteCacheSession() {
+        if (!IS_TOP) return;
+        if (CACHE_STATE.phase !== 'idle' || CACHE_STATE.active || CACHE_STATE.cacheId) {
+            CACHE_STATE.remoteActive = false;
+            CACHE_STATE.remoteBytes = 0;
+            CACHE_STATE.remotePhase = '';
+            return;
+        }
+        const map = readGlobalCacheSessions();
+        const entry = map[CACHE_PAGE_KEY];
+        if (!entry || entry.tabId === CACHE_TAB_ID) {
+            CACHE_STATE.remoteActive = false;
+            CACHE_STATE.remoteBytes = 0;
+            CACHE_STATE.remotePhase = '';
+            return;
+        }
+        const maxAgeMs = entry.phase === 'paused' ? (6 * 60 * 60 * 1000) : 15000;
+        if ((Date.now() - (entry.updatedAt || 0)) > maxAgeMs) {
+            removeGlobalCacheSession(false);
+            CACHE_STATE.remoteActive = false;
+            CACHE_STATE.remoteBytes = 0;
+            CACHE_STATE.remotePhase = '';
+            return;
+        }
+        CACHE_STATE.remoteActive = true;
+        CACHE_STATE.remoteBytes = Number(entry.bytes) || 0;
+        CACHE_STATE.remotePhase = String(entry.phase || 'capturing');
+        renderCachePanel();
+    }
+
+    if (IS_TOP && typeof GM_addValueChangeListener === 'function') {
+        try {
+            GM_addValueChangeListener(CACHE_GLOBAL_KEY, () => {
+                if (CACHE_STATE.phase === 'idle') {
+                    hydrateRemoteCacheSession();
+                    renderCachePanel();
+                }
+            });
+        } catch (e) { }
+    }
+
+    function getTotalCapturedMediaBytes() {
+        let total = 0;
+        for (let i = 0; i < CACHE_STATE.tracks.length; i++) {
+            total += CACHE_STATE.tracks[i].mediaBytes || 0;
+        }
+        return total;
+    }
+
+    function formatCacheBytes(bytes) {
+        const n = Number(bytes) || 0;
+        if (n < 1024) return `${n}B`;
+        if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)}KB`;
+        if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)}MB`;
+        return `${(n / 1024 / 1024 / 1024).toFixed(2)}GB`;
+    }
+
+    function sendDesktopNotify(title, body) {
+        return gmPostJson('/notify', { title: String(title || '媒体猎手'), body: String(body || '') }, 3000).catch(() => { });
+    }
+
+    // 兼容 ArrayBuffer 与带 byteOffset 的 TypedArray/DataView 安全深拷贝
+    function cloneBufferBytes(input) {
+        if (!input) return null;
+        if (input instanceof ArrayBuffer) {
+            return new Uint8Array(input.slice(0));
+        }
+        if (ArrayBuffer.isView(input)) {
+            const view = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+            const copy = new Uint8Array(view.byteLength);
+            copy.set(view);
+            return copy;
+        }
+        return null;
+    }
+
+    // 零拷贝偷窥前 8 字节，识别 fMP4 Init/Media 与 WebM EBML Header
+    function detectMseSegmentKind(input, ext) {
+        let len = 0;
+        let view = null;
+        if (input instanceof ArrayBuffer) {
+            len = input.byteLength;
+            view = new Uint8Array(input, 0, Math.min(8, len));
+        } else if (ArrayBuffer.isView(input)) {
+            len = input.byteLength;
+            view = new Uint8Array(input.buffer, input.byteOffset, Math.min(8, len));
+        } else {
+            return 'media';
+        }
+        if (len < 4 || !view) return 'media';
+        if (ext === 'webm') {
+            if (view[0] === 0x1A && view[1] === 0x45 && view[2] === 0xDF && view[3] === 0xA3) {
+                return 'init';
+            }
+            return 'media';
+        }
+        if (len >= 8) {
+            const b4 = view[4], b5 = view[5], b6 = view[6], b7 = view[7];
+            // ftyp 或 moov
+            if ((b4 === 0x66 && b5 === 0x74 && b6 === 0x79 && b7 === 0x70) ||
+                (b4 === 0x6D && b5 === 0x6F && b6 === 0x6F && b7 === 0x76)) {
+                return 'init';
+            }
+            // styp / sidx / moof / mdat 均属媒体片段
+            if ((b4 === 0x73 && b5 === 0x74 && b6 === 0x79 && b7 === 0x70) ||
+                (b4 === 0x73 && b5 === 0x69 && b6 === 0x64 && b7 === 0x78) ||
+                (b4 === 0x6D && b5 === 0x6F && b6 === 0x6F && b7 === 0x66) ||
+                (b4 === 0x6D && b5 === 0x64 && b6 === 0x61 && b7 === 0x74)) {
+                return 'media';
+            }
+        }
+        return 'media';
+    }
+
+    // 计算轻量 FNV-1a 32 位指纹（length + 头32B + 中32B + 尾32B），O(1) 避免全量哈希
+    function calcSegmentFingerprint(bytes) {
+        let hash = 0x811c9dc5;
+        const mix = (val) => {
+            hash ^= val & 0xFF;
+            hash = Math.imul(hash, 0x01000193) >>> 0;
+        };
+        const len = bytes.byteLength;
+        mix(len); mix(len >>> 8); mix(len >>> 16); mix(len >>> 24);
+        const sampleAt = (start) => {
+            const end = Math.min(len, start + 32);
+            for (let i = start; i < end; i++) mix(bytes[i]);
+        };
+        sampleAt(0);
+        if (len > 96) sampleAt((len >>> 1) - 16);
+        if (len > 32) sampleAt(len - 32);
+        return `${len}:${hash.toString(16)}`;
+    }
+
+    function parseMseMime(mime) {
+        const clean = String(mime || '').split(';')[0].trim().toLowerCase();
+        const isAudio = clean.startsWith('audio/');
+        let ext = isAudio ? 'm4a' : 'mp4';
+        if (clean.includes('webm')) ext = 'webm';
+        else if (clean.includes('ogg')) ext = 'ogg';
+        return { kind: isAudio ? 'audio' : 'video', ext, cleanMime: clean };
+    }
+
+    // 从 fMP4 Init Segment 的 mdhd Box 提取 timescale（兼容 version 0/1）
+    function extractMp4Timescale(bytes) {
+        if (!bytes || bytes.byteLength < 32) return 0;
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const end = bytes.byteLength - 28;
+        for (let i = 4; i <= end; i++) {
+            if (bytes[i] === 0x6D && bytes[i + 1] === 0x64 && bytes[i + 2] === 0x68 && bytes[i + 3] === 0x64) {
+                const boxSize = dv.getUint32(i - 4, false);
+                if (boxSize < 32 || (i - 4 + boxSize) > bytes.byteLength) continue;
+                const ver = bytes[i + 4];
+                const tsOff = (ver === 1) ? (i + 24) : (ver === 0 ? (i + 16) : -1);
+                if (tsOff < 0 || tsOff + 4 > bytes.byteLength) continue;
+                const ts = dv.getUint32(tsOff, false);
+                if (ts >= 1 && ts <= 100000000) return ts;
+            }
+        }
+        return 0;
+    }
+
+    // 从 fMP4 Media Segment 的 moof/traf/tfdt 读取精确起始时间戳（秒）
+    function extractFmp4TfdtSec(bytes, timescale) {
+        if (!bytes || !timescale || bytes.byteLength < 20) return -1;
+        const limit = Math.min(bytes.byteLength, 4096) - 16;
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        for (let i = 4; i <= limit; i++) {
+            if (bytes[i] === 0x74 && bytes[i + 1] === 0x66 && bytes[i + 2] === 0x64 && bytes[i + 3] === 0x74) {
+                const boxSize = dv.getUint32(i - 4, false);
+                const ver = bytes[i + 4];
+                if (ver === 0 && boxSize >= 16 && i + 12 <= bytes.byteLength) {
+                    return dv.getUint32(i + 8, false) / timescale;
+                }
+                if (ver === 1 && boxSize >= 20 && i + 16 <= bytes.byteLength) {
+                    const hi = dv.getUint32(i + 8, false);
+                    const lo = dv.getUint32(i + 12, false);
+                    return (hi * 4294967296 + lo) / timescale;
+                }
+            }
+        }
+        return -1;
+    }
+
+    // 最小化后台保活：仅在活跃捕捉态临时伪装可见态 + 拦截 visibilitychange + 无声音频防降频冻结
+    let cacheKeepAliveInstalled = false;
+    function installCacheKeepAliveGuards() {
+        if (!IS_TOP || cacheKeepAliveInstalled) return;
+        cacheKeepAliveInstalled = true;
+        try {
+            const doc = PAGE_WIN.document;
+            const docProto = PAGE_WIN.Document && PAGE_WIN.Document.prototype;
+            const origHiddenDesc = docProto ? Object.getOwnPropertyDescriptor(docProto, 'hidden') : null;
+            const origVisDesc = docProto ? Object.getOwnPropertyDescriptor(docProto, 'visibilityState') : null;
+            if (origHiddenDesc && typeof origHiddenDesc.get === 'function') {
+                Object.defineProperty(doc, 'hidden', {
+                    configurable: true,
+                    get: exportToPage(function () {
+                        if (CACHE_STATE.active && !CACHE_STATE.closing) return false;
+                        return origHiddenDesc.get.call(this);
+                    })
+                });
+            }
+            if (origVisDesc && typeof origVisDesc.get === 'function') {
+                Object.defineProperty(doc, 'visibilityState', {
+                    configurable: true,
+                    get: exportToPage(function () {
+                        if (CACHE_STATE.active && !CACHE_STATE.closing) return 'visible';
+                        return origVisDesc.get.call(this);
+                    })
+                });
+            }
+            // 仅在捕捉中拦截页面切后台事件，阻止播放器监听到最小化后自动暂停
+            const blockVisEvent = exportToPage(function (e) {
+                if (CACHE_STATE.active && !CACHE_STATE.closing && e && typeof e.stopImmediatePropagation === 'function') {
+                    e.stopImmediatePropagation();
+                }
+            });
+            doc.addEventListener('visibilitychange', blockVisEvent, true);
+            doc.addEventListener('webkitvisibilitychange', blockVisEvent, true);
+
+            // 若网页播放器在最小化期间偷偷调用 pause()，则带冷却自动恢复静音播放
+            doc.addEventListener('pause', function (e) {
+                if (!CACHE_STATE.active || CACHE_STATE.closing || CACHE_STATE.internalPausing) return;
+                const v = e && e.target;
+                if (!v || v.tagName !== 'VIDEO' || v.ended || v.readyState < 2) return;
+                const now = Date.now();
+                if (now - CACHE_STATE.lastAutoResumeAt < 400) return;
+                CACHE_STATE.lastAutoResumeAt = now;
+                setTimeout(() => {
+                    if (!CACHE_STATE.active || CACHE_STATE.closing || CACHE_STATE.internalPausing || v.ended) return;
+                    try {
+                        v.muted = true;
+                        v.playbackRate = CACHE_STATE.playbackRate;
+                        const p = v.play();
+                        if (p && typeof p.catch === 'function') p.catch(() => { });
+                    } catch (err) { }
+                }, 80);
+            }, true);
+
+            // 用户任意交互时顺带唤醒挂起的无声保活 AudioContext
+            doc.addEventListener('pointerdown', () => {
+                if (CACHE_STATE.active && !CACHE_STATE.closing && CACHE_STATE.keepAliveCtx && CACHE_STATE.keepAliveCtx.state === 'suspended') {
+                    CACHE_STATE.keepAliveCtx.resume().catch(() => { });
+                }
+            }, true);
+        } catch (e) { }
+    }
+
+    function startSilentKeepAliveAudio() {
+        if (!IS_TOP || !CACHE_STATE.active || CACHE_STATE.closing) return;
+        try {
+            if (CACHE_STATE.keepAliveCtx) {
+                if (CACHE_STATE.keepAliveCtx.state === 'suspended') {
+                    CACHE_STATE.keepAliveCtx.resume().catch(() => { });
+                }
+                return;
+            }
+            const AudioCtx = PAGE_WIN.AudioContext || PAGE_WIN.webkitAudioContext;
+            if (!AudioCtx) return;
+            const ctx = new AudioCtx();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.value = 30;
+            // 极微弱非零增益（约 -80dB），人耳无感但避免 Chromium 将全零轨判定为无音频而降频冻结
+            gain.gain.value = 0.0001;
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            CACHE_STATE.keepAliveCtx = ctx;
+            CACHE_STATE.keepAliveOsc = osc;
+            if (ctx.state === 'suspended') ctx.resume().catch(() => { });
+        } catch (e) { }
+    }
+
+    function stopSilentKeepAliveAudio() {
+        try {
+            if (CACHE_STATE.keepAliveOsc) {
+                try { CACHE_STATE.keepAliveOsc.stop(); } catch (e) { }
+                try { CACHE_STATE.keepAliveOsc.disconnect(); } catch (e) { }
+                CACHE_STATE.keepAliveOsc = null;
+            }
+            if (CACHE_STATE.keepAliveCtx) {
+                try { CACHE_STATE.keepAliveCtx.close().catch(() => { }); } catch (e) { }
+                CACHE_STATE.keepAliveCtx = null;
+            }
+        } catch (e) { }
+    }
+
+    installCacheKeepAliveGuards();
+
+    function stopCaptureTimers() {
+        stopSeekGuard();
+        stopCacheFlushTimer();
+        stopProgressTimer();
+        stopTurboAdvance();
+        stopSilentKeepAliveAudio();
+        if (CACHE_STATE.autoMergeTimer) {
+            clearTimeout(CACHE_STATE.autoMergeTimer);
+            CACHE_STATE.autoMergeTimer = null;
+        }
+        if (CACHE_STATE.detectTimer) {
+            clearTimeout(CACHE_STATE.detectTimer);
+            CACHE_STATE.detectTimer = null;
+        }
+        if (CACHE_STATE.phaseTimer) {
+            clearTimeout(CACHE_STATE.phaseTimer);
+            CACHE_STATE.phaseTimer = null;
+        }
+    }
+
+    function forceSeekVideosToStart(reasonText) {
+        try {
+            let sought = false;
+            document.querySelectorAll('video').forEach(v => {
+                try {
+                    if (!v.muted) v.muted = true;
+                    v.setAttribute('muted', '');
+                    v.autoplay = true;
+                    if (v.playbackRate !== CACHE_STATE.playbackRate) {
+                        v.playbackRate = CACHE_STATE.playbackRate;
+                    }
+                    // 仅在尚未确认从头起播时才拦截记忆续播，防止 4X/8X 正常播过 3s 被误拉回片头死循环
+                    if (!CACHE_STATE.seekGuardStartConfirmed && isFinite(v.currentTime)) {
+                        if (v.currentTime <= 3 && !v.paused && v.readyState >= 2) {
+                            CACHE_STATE.seekGuardStartConfirmed = true;
+                        } else if (v.currentTime > 3) {
+                            v.currentTime = 0;
+                            sought = true;
+                        }
+                    }
+                    if (v.paused && typeof v.play === 'function') {
+                        const p = v.play();
+                        if (p && typeof p.catch === 'function') p.catch(() => { });
+                    }
+                } catch (e) { }
+            });
+            // 尚未检测到 MSE 轨道时轻触常见播放器播放按钮触发拉流
+            if (CACHE_STATE.tracks.length === 0) {
+                const playSelectors = [
+                    '.dplayer-play-icon', '.art-icon-play', '.art-state',
+                    '.vjs-big-play-button', '.xgplayer-start', '.jw-icon-display',
+                    '.plyr__control--overlaid', '.bpx-player-ctrl-play'
+                ];
+                for (let i = 0; i < playSelectors.length; i++) {
+                    const btn = document.querySelector(playSelectors[i]);
+                    if (btn && typeof btn.click === 'function') {
+                        try { btn.click(); } catch (e) { }
+                        break;
+                    }
+                }
+            }
+            if (sought) {
+                CACHE_STATE.message = reasonText || '已归零从头捕捉';
+                CACHE_STATE.messageType = 'ok';
+                scheduleCacheUiUpdate();
+            }
+        } catch (e) { }
+    }
+
+    function startSeekGuard() {
+        CACHE_STATE.seekGuardUntil = Date.now() + 15000;
+        CACHE_STATE.seekGuardStartConfirmed = false;
+        if (CACHE_STATE.seekGuardTimer) clearInterval(CACHE_STATE.seekGuardTimer);
+        CACHE_STATE.seekGuardTimer = setInterval(() => {
+            if (!CACHE_STATE.active || CACHE_STATE.closing || Date.now() > CACHE_STATE.seekGuardUntil) {
+                stopSeekGuard();
+                return;
+            }
+            forceSeekVideosToStart('已拦截续播，正从 00:00 捕捉');
+        }, 400);
+    }
+
+    function stopSeekGuard() {
+        CACHE_STATE.seekGuardUntil = 0;
+        if (CACHE_STATE.seekGuardTimer) {
+            clearInterval(CACHE_STATE.seekGuardTimer);
+            CACHE_STATE.seekGuardTimer = null;
+        }
+    }
+
+    // 极速贴尾推进：仅在包含 currentTime 的连续缓冲区间内贴尾滑行，留 3s 重叠且保留 4X 静音兜底
+    function runTurboAdvanceStep() {
+        if (!CACHE_STATE.active || CACHE_STATE.closing || CACHE_STATE.turboDegraded) return;
+        // 若仍在防续播守卫期且尚未确认从头起播，暂停推进避免乒乓回弹
+        if (Date.now() < CACHE_STATE.seekGuardUntil && !CACHE_STATE.seekGuardStartConfirmed) return;
+        const now = Date.now();
+        if (now - CACHE_STATE.lastTurboAdvanceAt < CACHE_TURBO_COOLDOWN_MS) return;
+
+        try {
+            const videos = document.querySelectorAll('video');
+            for (let i = 0; i < videos.length; i++) {
+                const v = videos[i];
+                if (!v || v.ended || !isFinite(v.currentTime) || !v.buffered || v.buffered.length === 0) continue;
+                try {
+                    if (!v.muted) v.muted = true;
+                    if (v.playbackRate !== CACHE_STATE.playbackRate) v.playbackRate = CACHE_STATE.playbackRate;
+                    if (v.paused && typeof v.play === 'function') {
+                        const p = v.play();
+                        if (p && typeof p.catch === 'function') p.catch(() => { });
+                    }
+                    const range = findContainingBufferedRange(v.buffered, v.currentTime);
+                    if (!range) continue;
+                    const ahead = range.end - v.currentTime;
+                    if (ahead <= CACHE_TURBO_TRIGGER_AHEAD_SEC) continue;
+                    let target = Math.max(v.currentTime + 1, range.end - CACHE_TURBO_KEEP_OVERLAP_SEC);
+                    if (isFinite(v.duration) && v.duration > 1) {
+                        target = Math.min(target, v.duration - 0.5);
+                    }
+                    if (target > v.currentTime + 0.8) {
+                        v.currentTime = target;
+                        CACHE_STATE.lastTurboAdvanceAt = now;
+                        break;
+                    }
+                } catch (e) { }
+            }
+        } catch (e) { }
+    }
+
+    function startTurboAdvance() {
+        if (CACHE_STATE.turboTimer || CACHE_STATE.turboDegraded) return;
+        CACHE_STATE.turboTimer = setInterval(runTurboAdvanceStep, CACHE_TURBO_INTERVAL_MS);
+    }
+
+    function stopTurboAdvance() {
+        if (CACHE_STATE.turboTimer) {
+            clearInterval(CACHE_STATE.turboTimer);
+            CACHE_STATE.turboTimer = null;
+        }
+    }
+
+    function startProgressTimer() {
+        if (CACHE_STATE.progressTimer) return;
+        CACHE_STATE.progressTimer = setInterval(() => {
+            if (!CACHE_STATE.active || CACHE_STATE.closing) return;
+            // 持续保活静音、目标倍速、播放状态与无声音频上下文，防止最小化期间被暂停或重置回 1X
+            if (CACHE_STATE.keepAliveCtx && CACHE_STATE.keepAliveCtx.state === 'suspended') {
+                CACHE_STATE.keepAliveCtx.resume().catch(() => { });
+            }
+            try {
+                document.querySelectorAll('video').forEach(v => {
+                    try {
+                        if (!v.muted) v.muted = true;
+                        if (v.playbackRate !== CACHE_STATE.playbackRate) v.playbackRate = CACHE_STATE.playbackRate;
+                        if (v.paused && !CACHE_STATE.internalPausing && !v.ended && v.readyState >= 2 && typeof v.play === 'function') {
+                            const p = v.play();
+                            if (p && typeof p.catch === 'function') p.catch(() => { });
+                        }
+                    } catch (e) { }
+                });
+            } catch (e) { }
+            const total = getTotalCapturedMediaBytes();
+            upsertGlobalCacheSession({
+                cacheId: CACHE_STATE.cacheId,
+                phase: CACHE_STATE.phase === 'starting' ? 'starting' : 'capturing',
+                bytes: total,
+                trackCount: CACHE_STATE.tracks.length
+            });
+            scheduleCacheUiUpdate();
+        }, 1500);
+    }
+
+    function stopProgressTimer() {
+        if (CACHE_STATE.progressTimer) {
+            clearInterval(CACHE_STATE.progressTimer);
+            CACHE_STATE.progressTimer = null;
+        }
+    }
+
+    function createCacheTrack(kind, mime, ext, mseRef) {
+        const prefix = kind === 'audio' ? 'a' : 'v';
+        const idx = CACHE_STATE.trackSeqCounter[prefix]++;
+        const id = `${prefix}_${idx}`;
+        const track = {
+            id,
+            kind,
+            mime: String(mime || ''),
+            ext,
+            mseRef,
+            initSegment: null,
+            initHash: '',
+            initSent: false,
+            timescale: 0,
+            lastSegSec: -1,
+            gapCount: 0,
+            gapInfo: '',
+            pendingReset: false,
+            pendingChunks: [],
+            pendingBytes: 0,
+            seq: 0,
+            segCount: 0,
+            mediaBytes: 0,
+            totalBytes: 0,
+            dedupSkipped: 0,
+            dedupSet: new Set(),
+            dedupRing: [],
+            ended: false,
+            switched: false
+        };
+        CACHE_STATE.tracks.push(track);
+        autoSelectBestCacheTracks();
+        scheduleCacheUiUpdate();
+        updateButtonVisibility();
+        return track;
+    }
+
+    function autoSelectBestCacheTracks() {
+        const videos = CACHE_STATE.tracks.filter(t => t.kind === 'video');
+        const audios = CACHE_STATE.tracks.filter(t => t.kind === 'audio');
+        if (videos.length > 0 && (!CACHE_STATE.selectedVideoId || !videos.some(t => t.id === CACHE_STATE.selectedVideoId))) {
+            videos.sort((a, b) => (b.mediaBytes - a.mediaBytes) || (a.id < b.id ? -1 : 1));
+            CACHE_STATE.selectedVideoId = videos[0].id;
+        }
+        if (audios.length > 0 && (!CACHE_STATE.selectedAudioId || !audios.some(t => t.id === CACHE_STATE.selectedAudioId))) {
+            audios.sort((a, b) => (b.mediaBytes - a.mediaBytes) || (a.id < b.id ? -1 : 1));
+            CACHE_STATE.selectedAudioId = audios[0].id;
+        }
+    }
+
+    function resetTrackRuntimeStats() {
+        CACHE_STATE.tracks.forEach(t => {
+            t.initSent = false;
+            t.lastSegSec = -1;
+            t.gapCount = 0;
+            t.gapInfo = '';
+            t.pendingReset = false;
+            t.pendingChunks = [];
+            t.pendingBytes = 0;
+            t.seq = 0;
+            t.segCount = 0;
+            t.mediaBytes = 0;
+            t.totalBytes = 0;
+            t.dedupSkipped = 0;
+            t.dedupSet.clear();
+            t.dedupRing = [];
+            t.ended = false;
+            t.switched = false;
+        });
+    }
+
+    function scheduleCacheUiUpdate() {
+        if (!IS_TOP || CACHE_STATE.uiDirtyTimer) return;
+        CACHE_STATE.uiDirtyTimer = setTimeout(() => {
+            CACHE_STATE.uiDirtyTimer = null;
+            renderCachePanel();
+        }, 250);
+    }
+
+    function gmPostJson(endpoint, bodyObj, timeoutMs = 5000) {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                method: 'POST',
+                url: `${CACHE_API_BASE}${endpoint}`,
+                timeout: timeoutMs,
+                headers: { 'Content-Type': 'application/json' },
+                data: JSON.stringify(bodyObj || {}),
+                onload: (res) => {
+                    if (res.status >= 200 && res.status < 300) {
+                        try { resolve(JSON.parse(res.responseText || '{}')); }
+                        catch (e) { resolve({}); }
+                    } else {
+                        reject(new Error(`HTTP ${res.status}`));
+                    }
+                },
+                onerror: () => reject(new Error('network_error')),
+                ontimeout: () => reject(new Error('timeout'))
+            });
+        });
+    }
+
+    function gmPostBinary(endpoint, blob, headersObj, timeoutMs = 15000) {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                method: 'POST',
+                url: `${CACHE_API_BASE}${endpoint}`,
+                timeout: timeoutMs,
+                headers: headersObj,
+                data: blob,
+                onload: (res) => {
+                    if (res.status >= 200 && res.status < 300) resolve(res);
+                    else reject(new Error(`HTTP ${res.status}`));
+                },
+                onerror: () => reject(new Error('network_error')),
+                ontimeout: () => reject(new Error('timeout'))
+            });
+        });
+    }
+
+    function handleCacheServerUnavailable() {
+        CACHE_STATE.active = false;
+        CACHE_STATE.closing = true;
+        CACHE_STATE.phase = 'idle';
+        CACHE_STATE.sessionOpened = false;
+        CACHE_STATE.serverUnreachable = true;
+        CACHE_STATE.cacheId = '';
+        CACHE_STATE.openingPromise = null;
+        stopCaptureTimers();
+        removeGlobalCacheSession(true);
+        CACHE_STATE.tracks.forEach(t => {
+            t.pendingChunks = [];
+            t.pendingBytes = 0;
+            t.initSent = false;
+        });
+        CACHE_STATE.message = '请先启动本地服务';
+        CACHE_STATE.messageType = 'err';
+        scheduleCacheUiUpdate();
+    }
+
+    function ensureCacheSessionOpen() {
+        if (CACHE_STATE.cacheId) return Promise.resolve(CACHE_STATE.cacheId);
+        if (CACHE_STATE.closing) return Promise.reject(new Error('cache_closing'));
+        if (CACHE_STATE.openingPromise) return CACHE_STATE.openingPromise;
+
+        const safeTitle = String(document.title || window.location.hostname || '未命名缓存视频')
+            .replace(/[\x00-\x1f"'|&<>*:?/\\]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim() || '未命名缓存视频';
+
+        CACHE_STATE.openingPromise = gmPostJson('/cache/open', { title: safeTitle }, 4000)
+            .then(data => {
+                if (!data || !data.cacheId) throw new Error('missing cacheId');
+                CACHE_STATE.cacheId = String(data.cacheId);
+                CACHE_STATE.serverUnreachable = false;
+                CACHE_STATE.openingPromise = null;
+                return CACHE_STATE.cacheId;
+            })
+            .catch(err => {
+                CACHE_STATE.openingPromise = null;
+                handleCacheServerUnavailable();
+                throw err;
+            });
+        return CACHE_STATE.openingPromise;
+    }
+
+    function handleCacheMergedByToast() {
+        CACHE_STATE.active = false;
+        CACHE_STATE.closing = true;
+        CACHE_STATE.phase = 'idle';
+        CACHE_STATE.sessionOpened = false;
+        stopCaptureTimers();
+        removeGlobalCacheSession(true);
+        CACHE_STATE.cacheId = '';
+        CACHE_STATE.openingPromise = null;
+        resetTrackRuntimeStats();
+        CACHE_STATE.message = '已由系统通知保存';
+        CACHE_STATE.messageType = 'ok';
+        scheduleCacheUiUpdate();
+    }
+
+    function enqueueTrackFlush(track, force = false) {
+        if (!track || track.pendingBytes <= 0) return Promise.resolve();
+        if (!force && track.pendingBytes < CACHE_FLUSH_BYTES) return Promise.resolve();
+
+        const chunksToSend = track.pendingChunks;
+        const resetFlag = track.pendingReset ? '1' : '0';
+        const seqNum = track.seq++;
+        track.pendingChunks = [];
+        track.pendingBytes = 0;
+        track.pendingReset = false;
+
+        CACHE_STATE.uploadChain = CACHE_STATE.uploadChain.then(async () => {
+            // closing 锁：若已无 cacheId 且处于关闭期，直接拦截防止残留上传触发幽灵 0B 通知
+            if (!CACHE_STATE.cacheId && (CACHE_STATE.serverUnreachable || CACHE_STATE.closing)) return;
+            const cacheId = await ensureCacheSessionOpen();
+            if (!cacheId) return;
+            const blob = new Blob(chunksToSend, { type: 'application/octet-stream' });
+            await gmPostBinary('/cache/chunk', blob, {
+                'Content-Type': 'application/octet-stream',
+                'X-Cache-Id': cacheId,
+                'X-Track-Id': track.id,
+                'X-Track-Ext': track.ext,
+                'X-Seq': String(seqNum),
+                'X-Reset': resetFlag
+            });
+        }).catch((err) => {
+            if (err && String(err.message) === 'cache_closing') return;
+            // 若后端返回 404，说明用户已在 Win11 通知中心点击「保存合并」或会话已结束
+            if (err && String(err.message) === 'HTTP 404' && CACHE_STATE.cacheId) {
+                handleCacheMergedByToast();
+                return;
+            }
+            if (!CACHE_STATE.serverUnreachable && !CACHE_STATE.closing) {
+                handleCacheServerUnavailable();
+            }
+        });
+        return CACHE_STATE.uploadChain;
+    }
+
+    function flushAllCacheTracks(force = false) {
+        CACHE_STATE.tracks.forEach(t => {
+            if (t.pendingBytes > 0) enqueueTrackFlush(t, force);
+        });
+        return CACHE_STATE.uploadChain;
+    }
+
+    function startCacheFlushTimer() {
+        if (CACHE_STATE.flushTimer) return;
+        CACHE_STATE.flushTimer = setInterval(() => {
+            if (!CACHE_STATE.active || CACHE_STATE.closing) return;
+            flushAllCacheTracks(true);
+        }, CACHE_FLUSH_INTERVAL_MS);
+    }
+
+    function stopCacheFlushTimer() {
+        if (CACHE_STATE.flushTimer) {
+            clearInterval(CACHE_STATE.flushTimer);
+            CACHE_STATE.flushTimer = null;
+        }
+    }
+
+    // 开启捕捉时，将已有轨道的 Init Segment 补入待发送队列（seq=0），保证也有合法文件头
+    function seedInitSegments() {
+        CACHE_STATE.tracks.forEach(t => {
+            if (t.initSegment && !t.initSent) {
+                t.pendingChunks.unshift(t.initSegment);
+                t.pendingBytes += t.initSegment.byteLength;
+                t.totalBytes += t.initSegment.byteLength;
+                t.initSent = true;
+            }
+        });
+    }
+
+    // 一键默认启动：直接在当前标签页刷新并静音从头以极速捕捉（想同时观看可自行复制标签页）
+    function startCacheByReload() {
+        if (CACHE_STATE.remoteActive && CACHE_STATE.phase === 'idle') return;
+        try {
+            window.sessionStorage.setItem(CACHE_AUTOSTART_SESSION_KEY, '1');
+        } catch (e) { }
+        window.location.reload();
+    }
+
+    async function openCacheSessionAndBegin() {
+        if (CACHE_STATE.sessionOpened || CACHE_STATE.closing) return;
+        CACHE_STATE.sessionOpened = true;
+        CACHE_STATE.closing = false;
+        CACHE_STATE.internalPausing = false;
+        if (CACHE_STATE.detectTimer) {
+            clearTimeout(CACHE_STATE.detectTimer);
+            CACHE_STATE.detectTimer = null;
+        }
+        try {
+            const cid = await ensureCacheSessionOpen();
+            CACHE_STATE.phase = 'starting';
+            CACHE_STATE.message = '';
+            CACHE_STATE.messageType = '';
+            startSilentKeepAliveAudio();
+            startCacheFlushTimer();
+            seedInitSegments();
+            flushAllCacheTracks(true);
+            startProgressTimer();
+            if (!CACHE_STATE.turboDegraded) {
+                startTurboAdvance();
+            }
+            upsertGlobalCacheSession({
+                cacheId: cid,
+                phase: 'starting',
+                bytes: getTotalCapturedMediaBytes(),
+                trackCount: CACHE_STATE.tracks.length
+            });
+            scheduleCacheUiUpdate();
+            // 按钮先短暂显示「捕获中」，再切换为可点击的「暂停」
+            if (CACHE_STATE.phaseTimer) clearTimeout(CACHE_STATE.phaseTimer);
+            CACHE_STATE.phaseTimer = setTimeout(() => {
+                CACHE_STATE.phaseTimer = null;
+                if (CACHE_STATE.active && !CACHE_STATE.closing && CACHE_STATE.phase === 'starting') {
+                    CACHE_STATE.phase = 'capturing';
+                    upsertGlobalCacheSession({
+                        cacheId: CACHE_STATE.cacheId,
+                        phase: 'capturing',
+                        bytes: getTotalCapturedMediaBytes(),
+                        trackCount: CACHE_STATE.tracks.length
+                    });
+                    renderCachePanel();
+                }
+            }, 800);
+        } catch (e) {
+            // ensureCacheSessionOpen 已处理 handleCacheServerUnavailable
+        }
+    }
+
+    function activateCacheAutoStart() {
+        if (!IS_TOP || !cacheAutoStartPending) return;
+        cacheAutoStartPending = false;
+        CACHE_STATE.active = true;
+        CACHE_STATE.closing = false;
+        CACHE_STATE.internalPausing = false;
+        CACHE_STATE.phase = 'starting';
+        CACHE_STATE.sessionOpened = false;
+        CACHE_STATE.serverUnreachable = false;
+        CACHE_STATE.turboDegraded = false;
+        CACHE_STATE.lastTurboAdvanceAt = 0;
+        CACHE_STATE.playbackRate = CACHE_BASE_PLAYBACK_RATE;
+        CACHE_STATE.message = '';
+        CACHE_STATE.messageType = '';
+        startSilentKeepAliveAudio();
+        upsertGlobalCacheSession({
+            cacheId: '',
+            phase: 'starting',
+            bytes: 0,
+            trackCount: CACHE_STATE.tracks.length
+        });
+        scheduleCacheUiUpdate();
+        startSeekGuard();
+
+        // 25s 内未检测到任何 MSE 轨道时，弹出 Win11「下载失败」通知并复位
+        if (CACHE_STATE.detectTimer) clearTimeout(CACHE_STATE.detectTimer);
+        CACHE_STATE.detectTimer = setTimeout(async () => {
+            CACHE_STATE.detectTimer = null;
+            if (!CACHE_STATE.sessionOpened && CACHE_STATE.tracks.length === 0) {
+                CACHE_STATE.active = false;
+                CACHE_STATE.closing = true;
+                CACHE_STATE.phase = 'idle';
+                stopCaptureTimers();
+                removeGlobalCacheSession(true);
+                CACHE_STATE.message = '未检测到MSE';
+                CACHE_STATE.messageType = 'err';
+                renderCachePanel();
+                const safeTitle = String(document.title || window.location.hostname || '当前页面').slice(0, 80);
+                await sendDesktopNotify('下载失败', `未检测到可捕获的 MSE 媒体流：${safeTitle}`);
+            } else if (!CACHE_STATE.sessionOpened && CACHE_STATE.tracks.length > 0) {
+                openCacheSessionAndBegin();
+            }
+        }, 25000);
+
+        if (CACHE_STATE.tracks.length > 0) {
+            openCacheSessionAndBegin();
+        }
+    }
+
+    async function pauseCacheCapture() {
+        if (CACHE_STATE.phase !== 'capturing') return;
+        CACHE_STATE.active = false;
+        CACHE_STATE.internalPausing = true;
+        CACHE_STATE.phase = 'paused';
+        stopSeekGuard();
+        stopTurboAdvance();
+        stopProgressTimer();
+        stopCacheFlushTimer();
+        stopSilentKeepAliveAudio();
+        if (CACHE_STATE.autoMergeTimer) {
+            clearTimeout(CACHE_STATE.autoMergeTimer);
+            CACHE_STATE.autoMergeTimer = null;
+        }
+        try {
+            document.querySelectorAll('video').forEach(v => {
+                try { v.pause(); } catch (e) { }
+            });
+        } catch (e) { }
+        await flushAllCacheTracks(true);
+        if (!CACHE_STATE.serverUnreachable && !CACHE_STATE.closing) {
+            upsertGlobalCacheSession({
+                cacheId: CACHE_STATE.cacheId,
+                phase: 'paused',
+                bytes: getTotalCapturedMediaBytes(),
+                trackCount: CACHE_STATE.tracks.length
+            });
+            CACHE_STATE.message = '';
+            CACHE_STATE.messageType = '';
+        }
+        renderCachePanel();
+    }
+
+    function resumeCacheCapture() {
+        if (CACHE_STATE.phase !== 'paused' || CACHE_STATE.closing) return;
+        CACHE_STATE.active = true;
+        CACHE_STATE.internalPausing = false;
+        CACHE_STATE.phase = 'capturing';
+        CACHE_STATE.message = '';
+        CACHE_STATE.messageType = '';
+        startSilentKeepAliveAudio();
+        startCacheFlushTimer();
+        startProgressTimer();
+        if (!CACHE_STATE.turboDegraded) {
+            startTurboAdvance();
+        }
+        try {
+            document.querySelectorAll('video').forEach(v => {
+                try {
+                    v.muted = true;
+                    v.playbackRate = CACHE_STATE.playbackRate;
+                    const p = v.play();
+                    if (p && typeof p.catch === 'function') p.catch(() => { });
+                } catch (e) { }
+            });
+        } catch (e) { }
+        upsertGlobalCacheSession({
+            cacheId: CACHE_STATE.cacheId,
+            phase: 'capturing',
+            bytes: getTotalCapturedMediaBytes(),
+            trackCount: CACHE_STATE.tracks.length
+        });
+        renderCachePanel();
+    }
+
+    function clearCacheSession(sendDiscard = true) {
+        const oldCacheId = CACHE_STATE.cacheId;
+        CACHE_STATE.active = false;
+        CACHE_STATE.closing = true;
+        CACHE_STATE.phase = 'idle';
+        CACHE_STATE.sessionOpened = false;
+        CACHE_STATE.remoteActive = false;
+        CACHE_STATE.remoteBytes = 0;
+        CACHE_STATE.turboDegraded = false;
+        stopCaptureTimers();
+        removeGlobalCacheSession(true);
+        CACHE_STATE.cacheId = '';
+        CACHE_STATE.openingPromise = null;
+        CACHE_STATE.serverUnreachable = false;
+        CACHE_STATE.endedCount = 0;
+        resetTrackRuntimeStats();
+        if (sendDiscard && oldCacheId) {
+            gmPostJson('/cache/finish', { cacheId: oldCacheId, action: 'discard' }).catch(() => { });
+        }
+        CACHE_STATE.message = '';
+        CACHE_STATE.messageType = '';
+        scheduleCacheUiUpdate();
+    }
+
+    async function saveAndMergeCache(isAuto = false) {
+        if (!CACHE_STATE.cacheId) {
+            if (!isAuto) {
+                CACHE_STATE.message = CACHE_STATE.serverUnreachable ? '请先启动本地服务' : '暂无捕获数据';
+                CACHE_STATE.messageType = 'err';
+                scheduleCacheUiUpdate();
+            }
+            return;
+        }
+        CACHE_STATE.active = false;
+        CACHE_STATE.closing = true;
+        CACHE_STATE.phase = 'idle';
+        CACHE_STATE.sessionOpened = false;
+        CACHE_STATE.turboDegraded = false;
+        stopCaptureTimers();
+        removeGlobalCacheSession(true);
+        const hadGap = CACHE_STATE.tracks.some(t => t.gapCount > 0);
+        CACHE_STATE.message = isAuto ? '自动合并中...' : '正在合并...';
+        CACHE_STATE.messageType = '';
+        scheduleCacheUiUpdate();
+
+        await flushAllCacheTracks(true);
+        if (CACHE_STATE.serverUnreachable || !CACHE_STATE.cacheId) return;
+
+        autoSelectBestCacheTracks();
+        const vTrack = CACHE_STATE.tracks.find(t => t.id === CACHE_STATE.selectedVideoId && t.mediaBytes > 0);
+        const aTrack = CACHE_STATE.tracks.find(t => t.id === CACHE_STATE.selectedAudioId && t.mediaBytes > 0);
+        const finCacheId = CACHE_STATE.cacheId;
+        CACHE_STATE.cacheId = '';
+        if (!vTrack && !aTrack) {
+            gmPostJson('/cache/finish', { cacheId: finCacheId, action: 'discard' }).catch(() => { });
+            resetTrackRuntimeStats();
+            CACHE_STATE.message = '无有效正文';
+            CACHE_STATE.messageType = 'err';
+            scheduleCacheUiUpdate();
+            return;
+        }
+
+        const safeTitle = String(document.title || window.location.hostname || '未命名缓存视频')
+            .replace(/[\x00-\x1f"'|&<>*:?/\\]/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim() || '未命名缓存视频';
+
+        try {
+            await gmPostJson('/cache/finish', {
+                cacheId: finCacheId,
+                action: 'merge',
+                title: safeTitle,
+                videoTrackId: vTrack ? vTrack.id : '',
+                audioTrackId: aTrack ? aTrack.id : ''
+            }, 8000);
+            resetTrackRuntimeStats();
+            CACHE_STATE.message = hadGap ? '已合并(缺段)' : '已提交合并';
+            CACHE_STATE.messageType = hadGap ? 'err' : 'ok';
+        } catch (e) {
+            CACHE_STATE.message = '请先启动本地服务';
+            CACHE_STATE.messageType = 'err';
+        }
+        scheduleCacheUiUpdate();
+    }
+
+    function setupMediaSourceCapture() {
+        if (!IS_TOP) return;
+        const targetWin = PAGE_WIN;
+        if (!targetWin) return;
+        const msCtors = [];
+        if (typeof targetWin.MediaSource === 'function') msCtors.push(targetWin.MediaSource);
+        if (typeof targetWin.ManagedMediaSource === 'function') msCtors.push(targetWin.ManagedMediaSource);
+        if (msCtors.length === 0) return;
+
+        const markNative = (fn, name) => {
+            try {
+                Object.defineProperty(fn, 'toString', {
+                    value: exportToPage(function () { return `function ${name}() { [native code] }`; }),
+                    configurable: true
+                });
+            } catch (e) { }
+            return fn;
+        };
+
+        const hookCtor = (ctor) => {
+            if (!ctor || !ctor.prototype || typeof ctor.prototype.addSourceBuffer !== 'function') return;
+            const proto = ctor.prototype;
+            const originalAddSourceBuffer = proto.addSourceBuffer;
+            const originalEndOfStream = proto.endOfStream;
+
+            const wrappedAddSourceBuffer = function (mime) {
+                const msInstance = this;
+                const sb = originalAddSourceBuffer.apply(this, arguments);
+                try {
+                    const { kind, ext } = parseMseMime(mime);
+                    let activeTrack = createCacheTrack(kind, mime, ext, msInstance);
+
+                    if (cacheAutoStartPending) {
+                        activateCacheAutoStart();
+                    } else if (CACHE_STATE.active && !CACHE_STATE.closing && !CACHE_STATE.sessionOpened) {
+                        openCacheSessionAndBegin();
+                    }
+
+                    const origAppend = sb.appendBuffer;
+                    if (typeof origAppend === 'function') {
+                        const wrappedAppend = function (data) {
+                            try {
+                                const segKind = detectMseSegmentKind(data, activeTrack.ext);
+                                if (segKind === 'init') {
+                                    const copy = cloneBufferBytes(data);
+                                    if (copy && copy.byteLength > 0) {
+                                        const hash = calcSegmentFingerprint(copy);
+                                        const ts = (activeTrack.ext === 'mp4' || activeTrack.ext === 'm4a') ? extractMp4Timescale(copy) : 0;
+                                        if (!CACHE_STATE.active || CACHE_STATE.closing) {
+                                            // 空闲态仅保留最新极小 Init Segment，零正文缓存开销
+                                            activeTrack.initSegment = copy;
+                                            activeTrack.initHash = hash;
+                                            if (ts > 0) activeTrack.timescale = ts;
+                                            activeTrack.initSent = false;
+                                        } else if (!activeTrack.initHash || activeTrack.initHash === hash) {
+                                            activeTrack.initSegment = copy;
+                                            activeTrack.initHash = hash;
+                                            if (ts > 0) activeTrack.timescale = ts;
+                                            if (!activeTrack.initSent) {
+                                                activeTrack.pendingChunks.push(copy);
+                                                activeTrack.pendingBytes += copy.byteLength;
+                                                activeTrack.totalBytes += copy.byteLength;
+                                                activeTrack.initSent = true;
+                                                enqueueTrackFlush(activeTrack, false);
+                                            }
+                                        } else if (activeTrack.mediaBytes < CACHE_SWITCH_RESET_LIMIT) {
+                                            // 起播初期切清晰度：重置该轨并从新 Init Segment 起写
+                                            activeTrack.initSegment = copy;
+                                            activeTrack.initHash = hash;
+                                            if (ts > 0) activeTrack.timescale = ts;
+                                            activeTrack.lastSegSec = -1;
+                                            activeTrack.gapCount = 0;
+                                            activeTrack.gapInfo = '';
+                                            activeTrack.pendingChunks = [copy];
+                                            activeTrack.pendingBytes = copy.byteLength;
+                                            activeTrack.pendingReset = true;
+                                            activeTrack.seq = 0;
+                                            activeTrack.segCount = 0;
+                                            activeTrack.mediaBytes = 0;
+                                            activeTrack.totalBytes = copy.byteLength;
+                                            activeTrack.dedupSet.clear();
+                                            activeTrack.dedupRing = [];
+                                            activeTrack.initSent = true;
+                                            enqueueTrackFlush(activeTrack, true);
+                                        } else {
+                                            // 播放中切换清晰度/编码：自动切出新子轨防止花屏（传入 msInstance 而非 sb）
+                                            activeTrack.switched = true;
+                                            const nextTrack = createCacheTrack(activeTrack.kind, activeTrack.mime, activeTrack.ext, msInstance);
+                                            nextTrack.initSegment = copy;
+                                            nextTrack.initHash = hash;
+                                            if (ts > 0) nextTrack.timescale = ts;
+                                            nextTrack.pendingChunks.push(copy);
+                                            nextTrack.pendingBytes += copy.byteLength;
+                                            nextTrack.totalBytes += copy.byteLength;
+                                            nextTrack.initSent = true;
+                                            activeTrack = nextTrack;
+                                            CACHE_STATE.message = '清晰度已分轨';
+                                            CACHE_STATE.messageType = '';
+                                            enqueueTrackFlush(activeTrack, false);
+                                        }
+                                        scheduleCacheUiUpdate();
+                                    }
+                                } else if (CACHE_STATE.active && !CACHE_STATE.closing) {
+                                    const copy = cloneBufferBytes(data);
+                                    if (copy && copy.byteLength > 0) {
+                                        // 解析 fMP4 tfdt 时间戳，用于拦截启动期续播跳变脏片并检测缺段
+                                        let segSec = -1;
+                                        if ((activeTrack.ext === 'mp4' || activeTrack.ext === 'm4a') && activeTrack.timescale > 0) {
+                                            segSec = extractFmp4TfdtSec(copy, activeTrack.timescale);
+                                        }
+                                        if (segSec >= 0 && Date.now() < CACHE_STATE.seekGuardUntil) {
+                                            if (segSec <= 10) {
+                                                CACHE_STATE.seekGuardStartConfirmed = true;
+                                            } else if (activeTrack.lastSegSec < 10) {
+                                                // 启动期拦截播放器自动记忆进度跳播产生的孤立后半段，强制拉回 0 秒从头补齐
+                                                forceSeekVideosToStart('已拦截续播，正从 00:00 捕捉');
+                                                return origAppend.apply(this, arguments);
+                                            }
+                                        }
+
+                                        const fp = calcSegmentFingerprint(copy);
+                                        if (activeTrack.dedupSet.has(fp)) {
+                                            activeTrack.dedupSkipped++;
+                                        } else {
+                                            activeTrack.dedupSet.add(fp);
+                                            activeTrack.dedupRing.push(fp);
+                                            if (activeTrack.dedupRing.length > CACHE_DEDUP_WINDOW) {
+                                                const oldFp = activeTrack.dedupRing.shift();
+                                                activeTrack.dedupSet.delete(oldFp);
+                                            }
+                                            // 缺段检测：前向跳跃超过 10 秒时立即提醒；若处于极速贴尾模式则自动降级回纯 4X
+                                            if (segSec >= 0) {
+                                                if (activeTrack.lastSegSec >= 0 && (segSec - activeTrack.lastSegSec) > 10) {
+                                                    activeTrack.gapCount++;
+                                                    activeTrack.gapInfo = `${Math.floor(activeTrack.lastSegSec)}s→${Math.floor(segSec)}s`;
+                                                    if (!CACHE_STATE.turboDegraded) {
+                                                        CACHE_STATE.turboDegraded = true;
+                                                        stopTurboAdvance();
+                                                        CACHE_STATE.message = '缺段→4X';
+                                                        CACHE_STATE.messageType = 'err';
+                                                    } else {
+                                                        CACHE_STATE.message = `缺段 ${activeTrack.gapInfo}`;
+                                                        CACHE_STATE.messageType = 'err';
+                                                    }
+                                                }
+                                                if (segSec > activeTrack.lastSegSec) {
+                                                    activeTrack.lastSegSec = segSec;
+                                                }
+                                            }
+                                            // 补上尚未写入的 initSegment
+                                            if (activeTrack.initSegment && !activeTrack.initSent) {
+                                                activeTrack.pendingChunks.push(activeTrack.initSegment);
+                                                activeTrack.pendingBytes += activeTrack.initSegment.byteLength;
+                                                activeTrack.totalBytes += activeTrack.initSegment.byteLength;
+                                                activeTrack.initSent = true;
+                                            }
+                                            activeTrack.pendingChunks.push(copy);
+                                            activeTrack.pendingBytes += copy.byteLength;
+                                            activeTrack.segCount++;
+                                            activeTrack.mediaBytes += copy.byteLength;
+                                            activeTrack.totalBytes += copy.byteLength;
+                                            autoSelectBestCacheTracks();
+                                            enqueueTrackFlush(activeTrack, false);
+                                        }
+                                        scheduleCacheUiUpdate();
+                                    }
+                                }
+                            } catch (e) { }
+                            return origAppend.apply(this, arguments);
+                        };
+                        sb.appendBuffer = exportToPage(markNative(wrappedAppend, 'appendBuffer'));
+                    }
+
+                    if (typeof sb.changeType === 'function') {
+                        const origChangeType = sb.changeType;
+                        const wrappedChangeType = function (newMime) {
+                            try {
+                                const parsed = parseMseMime(newMime);
+                                activeTrack.mime = String(newMime || '');
+                                activeTrack.ext = parsed.ext;
+                                activeTrack.switched = true;
+                            } catch (e) { }
+                            return origChangeType.apply(this, arguments);
+                        };
+                        sb.changeType = exportToPage(markNative(wrappedChangeType, 'changeType'));
+                    }
+                } catch (e) { }
+                return sb;
+            };
+
+            try {
+                proto.addSourceBuffer = exportToPage(markNative(wrappedAddSourceBuffer, 'addSourceBuffer'));
+            } catch (e) {
+                console.warn('MediaHunter: MediaSource.addSourceBuffer hook skipped', e);
+            }
+
+            if (typeof originalEndOfStream === 'function') {
+                const wrappedEndOfStream = function () {
+                    try {
+                        const self = this;
+                        let matched = false;
+                        CACHE_STATE.tracks.forEach(t => {
+                            if (t.mseRef === self) {
+                                t.ended = true;
+                                matched = true;
+                            }
+                        });
+                        if (matched && CACHE_STATE.active && !CACHE_STATE.closing) {
+                            CACHE_STATE.endedCount++;
+                            flushAllCacheTracks(true);
+                            const withData = CACHE_STATE.tracks.filter(t => t.mediaBytes > 0);
+                            const allEnded = withData.length > 0 && withData.every(t => t.ended);
+                            if (allEnded) {
+                                CACHE_STATE.message = '即将合并...';
+                                CACHE_STATE.messageType = 'ok';
+                                if (CACHE_STATE.autoMergeTimer) clearTimeout(CACHE_STATE.autoMergeTimer);
+                                // 预留 900ms 防抖窗口，等待音视频双轨依次触发 endOfStream
+                                CACHE_STATE.autoMergeTimer = setTimeout(() => {
+                                    CACHE_STATE.autoMergeTimer = null;
+                                    if (CACHE_STATE.active && !CACHE_STATE.closing && CACHE_STATE.cacheId) {
+                                        saveAndMergeCache(true);
+                                    }
+                                }, 900);
+                            } else {
+                                CACHE_STATE.message = '等待另轨完结';
+                                CACHE_STATE.messageType = '';
+                            }
+                            scheduleCacheUiUpdate();
+                        }
+                    } catch (e) { }
+                    return originalEndOfStream.apply(this, arguments);
+                };
+                try {
+                    proto.endOfStream = exportToPage(markNative(wrappedEndOfStream, 'endOfStream'));
+                } catch (e) { }
+            }
+        };
+
+        msCtors.forEach(hookCtor);
+    }
+
+    setupMediaSourceCapture();
+    if (cacheAutoStartPending) {
+        activateCacheAutoStart();
+    }
+
+    if (IS_TOP) {
+        window.addEventListener('beforeunload', () => {
+            if (CACHE_STATE.cacheId && !CACHE_STATE.closing) {
+                CACHE_STATE.closing = true;
+                stopCaptureTimers();
+                removeGlobalCacheSession(true);
+                try {
+                    gmPostJson('/cache/finish', { cacheId: CACHE_STATE.cacheId, action: 'discard' }, 1500).catch(() => { });
+                } catch (e) { }
+            } else if (CACHE_STATE.active) {
+                removeGlobalCacheSession(true);
+            }
+        });
+    }
+
+    function renderCachePanel() {
+        if (!IS_TOP || !shadowRoot) return;
+        const bar = shadowRoot.getElementById('mh-cache-bar');
+        if (!bar) return;
+
+        const dot = bar.querySelector('.mh-cache-dot');
+        const meta = bar.querySelector('.mh-cache-bar-meta');
+        const btnToggle = bar.querySelector('#mh-cache-toggle');
+        const btnSave = bar.querySelector('#mh-cache-save');
+
+        const localTrackCount = CACHE_STATE.tracks.length;
+        const totalBytes = getTotalCapturedMediaBytes();
+        const phase = CACHE_STATE.phase;
+        const isRemoteIdle = (phase === 'idle' && CACHE_STATE.remoteActive);
+
+        if (dot) {
+            dot.className = 'mh-cache-dot' + ((phase === 'capturing' || phase === 'starting' || isRemoteIdle) ? ' active' : (localTrackCount > 0 ? ' ready' : ''));
+        }
+        if (meta) {
+            let txt = '';
+            let cls = '';
+            if (CACHE_STATE.message) {
+                txt = CACHE_STATE.message;
+                cls = CACHE_STATE.messageType || '';
+            } else if (isRemoteIdle) {
+                txt = `他页 ${formatCacheBytes(CACHE_STATE.remoteBytes)}`;
+                cls = 'ok';
+            } else if (phase === 'starting') {
+                txt = totalBytes > 0 ? formatCacheBytes(totalBytes) : '启动中';
+                cls = totalBytes > 0 ? 'ok' : '';
+            } else if (phase === 'capturing') {
+                txt = formatCacheBytes(totalBytes);
+                cls = 'ok';
+            } else if (phase === 'paused') {
+                txt = `已暂停 ${formatCacheBytes(totalBytes)}`;
+                cls = '';
+            } else if (localTrackCount > 0) {
+                txt = `${localTrackCount}轨`;
+                cls = '';
+            }
+            meta.textContent = txt;
+            meta.className = 'mh-cache-bar-meta' + (cls ? ` ${cls}` : '');
+        }
+        if (btnToggle) {
+            if (isRemoteIdle) {
+                btnToggle.textContent = '捕捉中';
+                btnToggle.className = 'mh-cache-btn starting';
+                btnToggle.disabled = true;
+            } else if (phase === 'starting') {
+                btnToggle.textContent = '捕获中';
+                btnToggle.className = 'mh-cache-btn starting';
+                btnToggle.disabled = true;
+            } else if (phase === 'capturing') {
+                btnToggle.textContent = '暂停';
+                btnToggle.className = 'mh-cache-btn rec';
+                btnToggle.disabled = false;
+            } else if (phase === 'paused') {
+                btnToggle.textContent = '继续';
+                btnToggle.className = 'mh-cache-btn primary';
+                btnToggle.disabled = false;
+            } else {
+                btnToggle.textContent = '开始';
+                btnToggle.className = 'mh-cache-btn primary';
+                btnToggle.disabled = false;
+            }
+        }
+        if (btnSave) {
+            btnSave.disabled = ((phase !== 'capturing' && phase !== 'paused') || !CACHE_STATE.cacheId || totalBytes <= 0);
+        }
+    }
+    // ==================== 通用 MSE 媒体缓存捕捉模块结束 ====================
+
     // 对无 ENDLIST 的可疑 HLS 清单执行一次绕缓存动态复查，区分滚动直播与漏标 ENDLIST 的静态点播
     function scheduleLiveRecheck(mediaItem, prevMeta, sessionId) {
         const dedupKey = getMediaDedupKey(mediaItem.url);
@@ -2546,12 +4162,41 @@
         popup.id = 'mh-popup';
         popup.innerHTML = safeHTML(`
             <div id="mh-header"><h3>MediaHunter 媒体猎手</h3><div id="mh-close-btn">${ICONS.close}</div></div>
+            <div id="mh-pinned-content"></div>
             <div id="mh-content"></div>
+            <div id="mh-cache-bar">
+                <div id="mh-cache-bar-info">
+                    <div class="mh-cache-bar-title"><span class="mh-cache-dot"></span><span>缓存捕捉</span></div>
+                    <span class="mh-cache-bar-meta"></span>
+                </div>
+                <div class="mh-cache-bar-btns">
+                    <button class="mh-cache-btn primary" id="mh-cache-toggle" title="刷新当前页并以极速静音从头无损捕捉（播完自动保存合并）">开始</button>
+                    <button class="mh-cache-btn primary" id="mh-cache-save" disabled title="立即刷盘并无损合并保存已捕获内容">保存</button>
+                </div>
+            </div>
         `);
         root.appendChild(popup);
         popup.querySelector('#mh-close-btn').onclick = togglePopup;
+        popup.querySelector('#mh-cache-toggle').onclick = () => {
+            if (CACHE_STATE.remoteActive && !CACHE_STATE.active && !CACHE_STATE.cacheId) return;
+            if (CACHE_STATE.phase === 'idle') {
+                startCacheByReload();
+            } else if (CACHE_STATE.phase === 'capturing') {
+                pauseCacheCapture();
+            } else if (CACHE_STATE.phase === 'paused') {
+                resumeCacheCapture();
+            }
+        };
+        popup.querySelector('#mh-cache-save').onclick = () => {
+            if (!CACHE_STATE.cacheId) return;
+            saveAndMergeCache(false);
+        };
+        hydrateRemoteCacheSession();
+        renderCachePanel();
 
         shadowRoot.appendChild(root);
+        // 打开页面即刻按 pageKey 检出活跃任务并置顶回填，避免用户重复下载
+        syncActiveTasksFromServer(true);
 
         window.addEventListener('message', (event) => {
             const data = event && event.data;
@@ -2621,7 +4266,7 @@
 
         if (sniffedList.length > 1) {
             displayList = displayList.filter(m => {
-                if (m.isPageUrl || m.isLive) return true;
+                if (m._isRestoredTask || m.isPageUrl || m.isLive) return true;
                 if (m.type === 'audio') return true;
 
                 // 如果是主流媒体（m3u8, mpd, flv），即使没有解析出分辨率，也绝不能在 UI 渲染时过滤掉！
@@ -2649,7 +4294,7 @@
 
         buttonVisibilityTimer = setTimeout(() => {
             const renderable = getRenderableMedia();
-            const shouldShow = renderable.length > 0 || isKnownYtDlpSite();
+            const shouldShow = renderable.length > 0 || isKnownYtDlpSite() || CACHE_STATE.tracks.length > 0 || CACHE_STATE.active;
 
             if (shouldShow) {
                 root.style.display = 'block';
@@ -2669,6 +4314,8 @@
         popup.style.display = STATE.isPopupOpen ? 'flex' : 'none';
         if (STATE.isPopupOpen) {
             scanDOM();
+            hydrateRemoteCacheSession();
+            syncActiveTasksFromServer();
             scheduleRender();
         } else {
             updateButtonVisibility();
@@ -2680,6 +4327,7 @@
         isRenderPending = true;
         window.requestAnimationFrame(() => {
             renderCards();
+            renderCachePanel();
             isRenderPending = false;
         });
     }
@@ -2895,7 +4543,7 @@
 
         // 放宽候选过滤：除 type === 'audio' 外，命中明确音轨路径/MIME 的特征也纳入候选
         const audioCandidates = STATE.mediaList.filter(item =>
-            item && !item.isLive && !item.isPageUrl && item.url && item.url !== vUrl &&
+            item && !item._isRestoredTask && !item.isLive && !item.isPageUrl && item.url && item.url !== vUrl &&
             (item.type === 'audio' || isBiliAudioUrl(item.url) || isByteAudioUrl(item.url) || /\/DASH_AUDIO/i.test(item.url) || /mime=audio/i.test(item.url))
         );
         if (audioCandidates.length === 0) return null;
@@ -2979,142 +4627,360 @@
         return null;
     }
 
+    // 仅当页面存在活跃下载/录制卡片时，按 1s 间隔轻量轮询 /tasks；仅进度变化时原地更新角标避免重建抖动
+    let activeTaskPollTimer = null;
+    let lastTasksSyncAt = 0;
+    let tasksSyncSeq = 0;
+    let lastAppliedTasksSyncSeq = 0;
+    let spaResyncTimer = null;
+    const ACTIVE_TASKS_CACHE = new Map();
+    const ACTIVE_TASK_STATES = new Set(['starting', 'waiting', 'downloading', 'recording', 'stopping', 'postprocess']);
+    function getActiveTaskMediaItems() {
+        return STATE.mediaList.filter(m => Boolean(m._activeTaskId));
+    }
+    function stopTaskPolling() {
+        if (activeTaskPollTimer) {
+            clearInterval(activeTaskPollTimer);
+            activeTaskPollTimer = null;
+        }
+    }
+    // 尝试用已缓存的后端活跃任务快照立即认领单条媒体（零额外网络请求）
+    function claimActiveTaskForMedia(media) {
+        if (!media || media._activeTaskId || ACTIVE_TASKS_CACHE.size === 0) return false;
+        const dk = media._dedupKey || getMediaDedupKey(media.url);
+        const snap = ACTIVE_TASKS_CACHE.get(dk);
+        if (!snap || !ACTIVE_TASK_STATES.has(snap.status)) return false;
+        media._activeTaskId = String(snap.taskId);
+        media._taskStatus = String(snap.status);
+        media._taskProgress = (typeof snap.progressPercent === 'number' && snap.progressPercent >= 0) ? snap.progressPercent : 0;
+        media._taskElapsedSec = (typeof snap.elapsedSec === 'number' && snap.elapsedSec >= 0) ? Math.floor(snap.elapsedSec) : 0;
+        media._taskStartAt = 0; // 继承的任务跳过 950ms 过渡，直接显示「保存/取消」
+        return true;
+    }
+    // 格式化活跃直播录制时长（MM:SS，超过 1 小时显示 H:MM:SS）
+    function formatTaskElapsed(sec) {
+        const s = Math.max(0, Math.floor(Number(sec) || 0));
+        const h = Math.floor(s / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        const rem = s % 60;
+        const pad = (n) => (n < 10 ? '0' + n : String(n));
+        return h > 0 ? `${h}:${pad(m)}:${pad(rem)}` : `${pad(m)}:${pad(rem)}`;
+    }
+
+    // 按后端快照构建同页面回填的置顶占位卡片（待本页嗅探命中同一资源后原地融合转正）
+    function createRestoredTaskMedia(snap) {
+        const isLive = Boolean(snap.isLive) || snap.mode === 'live';
+        const rawExt = (typeof snap.ext === 'string' && snap.ext) ? snap.ext.toLowerCase() : (isLive ? 'flv' : 'mp4');
+        const dur = (!isLive && typeof snap.duration === 'number' && isFinite(snap.duration) && snap.duration > 0) ? snap.duration : 0;
+        return {
+            id: `restored_${String(snap.taskId)}`,
+            url: '',
+            title: String(snap.title || document.title || '后台进行中任务'),
+            type: 'video',
+            ext: rawExt,
+            duration: dur,
+            width: 0,
+            height: 0,
+            resolution: String(snap.resolution || ''),
+            resGuessed: false,
+            isLive: isLive,
+            isPageUrl: snap.mode === 'auto',
+            referer: window.location.href,
+            origin: window.location.origin,
+            _dedupKey: String(snap.dedupKey || ''),
+            _pageKey: String(snap.pageKey || ''),
+            _isRestoredTask: true,
+            _hasAudioPair: Boolean(snap.hasAudioPair),
+            _activeTaskId: String(snap.taskId),
+            _taskStatus: String(snap.status),
+            _taskProgress: (typeof snap.progressPercent === 'number' && snap.progressPercent >= 0) ? snap.progressPercent : 0,
+            _taskElapsedSec: (typeof snap.elapsedSec === 'number' && snap.elapsedSec >= 0) ? Math.floor(snap.elapsedSec) : 0,
+            _taskStartAt: 0
+        };
+    }
+
+    // 跨标签页继承活跃任务：三重校验（session + 单调 seq + 实时 pageKey）防 SPA 切页乱序污染首页/他页
+    function syncActiveTasksFromServer(force = true) {
+        if (!IS_TOP) return;
+        const now = Date.now();
+        if (!force && (now - lastTasksSyncAt) < 1200) return;
+        lastTasksSyncAt = now;
+        const reqSession = PAGE_SESSION_ID;
+        const reqSeq = ++tasksSyncSeq;
+        const reqPageKey = getNormalizedPageKey(window.location.href);
+        gmPostJson('/tasks', {}, 4000).then(data => {
+            if (reqSession !== PAGE_SESSION_ID || reqSeq < lastAppliedTasksSyncSeq) return;
+            const livePageKey = getNormalizedPageKey(window.location.href);
+            // 若请求飞出期间页面已切换（例如从视频页跳回 B 站首页），直接丢弃过期响应
+            if (livePageKey !== reqPageKey) return;
+            lastAppliedTasksSyncSeq = reqSeq;
+
+            const taskList = (data && Array.isArray(data.tasks)) ? data.tasks : [];
+            ACTIVE_TASKS_CACHE.clear();
+            const activeSnaps = [];
+            taskList.forEach(t => {
+                if (t && ACTIVE_TASK_STATES.has(t.status)) {
+                    activeSnaps.push(t);
+                    if (t.dedupKey) ACTIVE_TASKS_CACHE.set(t.dedupKey, t);
+                }
+            });
+
+            let changed = false;
+            // 清理不属于当前页面的错位占位回填卡（兜底防御任何 SPA 竞态）
+            for (let i = STATE.mediaList.length - 1; i >= 0; i--) {
+                const m = STATE.mediaList[i];
+                if (m && m._isRestoredTask && m._pageKey && livePageKey && m._pageKey !== livePageKey) {
+                    STATE.mediaList.splice(i, 1);
+                    changed = true;
+                }
+            }
+
+            if (activeSnaps.length > 0) {
+                STATE.mediaList.forEach(m => {
+                    if (claimActiveTaskForMedia(m)) changed = true;
+                });
+                // 同一播放页尚未认领的活跃下载/录制任务，立即重建置顶卡片（无需等待本页嗅探完成）
+                activeSnaps.forEach(snap => {
+                    if (!snap.taskId || snap.mode === 'cache_mux') return;
+                    if (!snap.pageKey || !livePageKey || snap.pageKey !== livePageKey) return;
+                    const alreadyExists = STATE.mediaList.some(m => m && m._activeTaskId === String(snap.taskId));
+                    if (!alreadyExists) {
+                        STATE.mediaList.push(createRestoredTaskMedia(snap));
+                        changed = true;
+                    }
+                });
+            }
+
+            if (changed) {
+                ensureTaskPolling();
+                updateButtonVisibility();
+                scheduleRender();
+            }
+        }).catch(() => { });
+    }
+    function ensureTaskPolling() {
+        if (activeTaskPollTimer) return;
+        if (getActiveTaskMediaItems().length === 0) return;
+        activeTaskPollTimer = setInterval(() => {
+            const activeItems = getActiveTaskMediaItems();
+            if (activeItems.length === 0) {
+                stopTaskPolling();
+                return;
+            }
+            const reqSession = PAGE_SESSION_ID;
+            const reqSeq = ++tasksSyncSeq;
+            const reqPageKey = getNormalizedPageKey(window.location.href);
+            gmPostJson('/tasks', {}, 4000).then(data => {
+                if (reqSession !== PAGE_SESSION_ID || reqSeq < lastAppliedTasksSyncSeq) return;
+                if (getNormalizedPageKey(window.location.href) !== reqPageKey) return;
+                lastAppliedTasksSyncSeq = reqSeq;
+                const taskList = (data && Array.isArray(data.tasks)) ? data.tasks : [];
+                const map = new Map();
+                ACTIVE_TASKS_CACHE.clear();
+                taskList.forEach(t => {
+                    if (t && t.taskId) map.set(t.taskId, t);
+                    if (t && t.dedupKey && ACTIVE_TASK_STATES.has(t.status)) ACTIVE_TASKS_CACHE.set(t.dedupKey, t);
+                });
+                let layoutChanged = false;
+                let removedRestored = false;
+                activeItems.forEach(m => {
+                    const tid = m._activeTaskId;
+                    const snap = map.get(tid);
+                    if (!snap || !ACTIVE_TASK_STATES.has(snap.status)) {
+                        if (m._isRestoredTask) {
+                            // 未在本页嗅探到真实直链的纯占位回填卡，任务结束后直接移除
+                            const idx = STATE.mediaList.indexOf(m);
+                            if (idx !== -1) STATE.mediaList.splice(idx, 1);
+                            removedRestored = true;
+                        } else {
+                            const failed = snap && snap.status === 'failed';
+                            m._activeTaskId = '';
+                            m._taskStatus = '';
+                            m._taskProgress = 0;
+                            m._taskElapsedSec = 0;
+                            m._taskStartAt = 0;
+                            if (failed) {
+                                m._dlErrUntil = Date.now() + 2000;
+                                m._dlErrText = '失败';
+                            }
+                        }
+                        layoutChanged = true;
+                    } else {
+                        const serverStatus = String(snap.status);
+                        const introDone = (Date.now() - (m._taskStartAt || 0)) >= 950;
+                        // 单向状态机：过渡期结束后不再被后端暂时的 starting 状态倒退回「下载中/录制中」
+                        const nextStatus = (serverStatus === 'starting' && introDone)
+                            ? (m.isLive ? 'recording' : 'downloading')
+                            : (m._taskStatus === 'stopping' ? 'stopping' : serverStatus);
+                        const nextPct = (typeof snap.progressPercent === 'number' && snap.progressPercent >= 0) ? snap.progressPercent : (m._taskProgress || 0);
+                        const nextElapsed = (typeof snap.elapsedSec === 'number' && snap.elapsedSec >= 0) ? Math.floor(snap.elapsedSec) : (m._taskElapsedSec || 0);
+                        if (nextStatus !== m._taskStatus) {
+                            m._taskStatus = nextStatus;
+                            layoutChanged = true;
+                        }
+                        if (m.isLive) {
+                            if (nextElapsed !== m._taskElapsedSec) {
+                                m._taskElapsedSec = nextElapsed;
+                                // 仅时长变化时原地更新角标文本，不重建 DOM、不重播入场动画
+                                const tagTxtEl = shadowRoot ? shadowRoot.getElementById(`mh-task-tag-txt-${m.id}`) : null;
+                                if (tagTxtEl) {
+                                    tagTxtEl.textContent = formatTaskElapsed(nextElapsed);
+                                } else {
+                                    layoutChanged = true;
+                                }
+                            }
+                        } else if (nextPct !== m._taskProgress) {
+                            m._taskProgress = nextPct;
+                            // 仅进度变化时原地更新角标百分比，不重建 DOM、不重播入场动画
+                            const tagTxtEl = shadowRoot ? shadowRoot.getElementById(`mh-task-tag-txt-${m.id}`) : null;
+                            if (tagTxtEl) {
+                                const clampedPct = Math.max(0, Math.min(100, Math.round(nextPct)));
+                                tagTxtEl.textContent = `${clampedPct}%`;
+                            } else {
+                                layoutChanged = true;
+                            }
+                        }
+                    }
+                });
+                if (getActiveTaskMediaItems().length === 0) stopTaskPolling();
+                if (removedRestored) updateButtonVisibility();
+                if (layoutChanged) scheduleRender();
+            }).catch(() => { });
+        }, 1000);
+    }
+
+    // 按节点顺序执行最小 DOM 变更，避免列表刷新时销毁/移动已有按钮导致点击吞键
+    function syncChildrenInOrder(parent, desiredNodes) {
+        if (!parent) return;
+        for (let i = 0; i < desiredNodes.length; i++) {
+            const desired = desiredNodes[i];
+            if (parent.children[i] !== desired) {
+                parent.insertBefore(desired, parent.children[i] || null);
+            }
+        }
+        while (parent.children.length > desiredNodes.length) {
+            parent.removeChild(parent.lastElementChild);
+        }
+    }
+
     function renderCards() {
         const container = shadowRoot ? shadowRoot.getElementById('mh-content') : null;
+        const pinnedContainer = shadowRoot ? shadowRoot.getElementById('mh-pinned-content') : null;
         if (!container) return;
 
         const displayList = getRenderableMedia();
         const { primaryList, otherList } = partitionDisplayMedia(displayList);
-        const visibleList = (otherList.length > 0 && STATE.showOtherMedia)
+        const allSorted = (otherList.length > 0 && STATE.showOtherMedia)
             ? [...sortMediaList(primaryList), ...sortMediaList(otherList)]
             : sortMediaList(primaryList);
 
-        const fragment = document.createDocumentFragment();
+        // 拆分顶部固定置顶区（活跃录制/下载）与可滚动列表区
+        const pinnedList = allSorted.filter(m => Boolean(m._activeTaskId));
+        const normalList = allSorted.filter(m => !m._activeTaskId);
 
-        visibleList.forEach(media => {
-            const card = document.createElement('div');
-            card.className = media.isPageUrl ? 'mh-card mh-card-page' : 'mh-card';
-            const icon = media.type === 'video' ? ICONS.video : ICONS.audio;
-
-            let durationHtml;
-            if (media.isLive) {
-                durationHtml = `<span class="mh-tag-dur mh-tag-live">LIVE</span>`;
-            } else {
-                const durationStr = !media.isPageUrl ? formatDuration(media.duration) : '--:--';
-                durationHtml = `<span class="mh-tag-dur">${durationStr}</span>`;
+        // 收集两区现有可复用节点，确保点击按下→抬起期间按钮节点始终存活
+        const existingMap = new Map();
+        [pinnedContainer, container].forEach(host => {
+            if (!host) return;
+            for (let i = 0; i < host.children.length; i++) {
+                const el = host.children[i];
+                const key = el.dataset && el.dataset.mhKey;
+                if (key) existingMap.set(key, el);
             }
+        });
 
-            // 清晰度标识严格优先显示真实分辨率（如 1920x1080），无分辨率时再回退档位标识（蓝光/超清/高清/标清/流畅/原画）
-            const displayRes = (media.width > 0 && media.height > 0)
-                ? getResolution(media.width, media.height)
-                : (media.resolution || '--');
-            let resHtml = `<span class="mh-tag-txt">${escapeHtml(displayRes)}</span>`;
-            const safeExtStr = (typeof media.ext === 'string' && media.ext ? media.ext : 'unknown').toUpperCase();
-            let extHtml = `<span class="mh-tag-txt">.${escapeHtml(safeExtStr)}</span>`;
+        const createCardEl = (media) => {
             const safeId = escapeHtml(media.id);
-
-            let currentCopyText = "复制";
-            if (media._copyUntil && Date.now() < media._copyUntil) {
-                currentCopyText = media._copyText || "成功";
-            }
-
-            const matchedAudio = findMatchingAudioTrack(media);
-            const defaultDlText = media.isLive ? "录制" : (matchedAudio ? "音视频" : "下载");
-            const dlBtnTitle = matchedAudio
-                ? "已自动配对最佳音轨，点击一键下载并在后台无损合并为 MP4"
-                : (media.isLive ? "点击开始录制直播（在系统通知中心可停止）" : "点击开始下载");
-            let currentDlText = defaultDlText;
-            let dlBtnStyle = "";
-            const now = Date.now();
-
-            if (media._dlUntil && now < media._dlUntil) {
-                currentDlText = media.isLive ? "录制中" : "下载中";
-                dlBtnStyle = "background: #2b8a3e !important;";
-            } else if (media._dlErrUntil && now < media._dlErrUntil) {
-                currentDlText = media._dlErrText || "未连接";
-                dlBtnStyle = "background: #e03131 !important;";
-            }
-
+            const card = document.createElement('div');
+            card.dataset.mhKey = String(media.id);
             card.innerHTML = safeHTML(`
                 <div class="mh-card-top">
-                    <div class="mh-card-icon">${icon}</div>
+                    <div class="mh-card-icon"></div>
                     <div class="mh-card-title"></div>
                 </div>
                 <div class="mh-card-bottom">
-                    <div class="mh-info-group">${durationHtml}${resHtml}${extHtml}</div>
+                    <div class="mh-info-group"></div>
                     <div class="mh-actions">
-                        <button class="mh-btn mh-btn-copy" id="mh-copy-${safeId}" title="单击复制直链，按住 Alt + 单击复制 yt-dlp 命令">${escapeHtml(currentCopyText)}</button>
-                        <button class="mh-btn mh-btn-ytdlp" id="mh-dl-${safeId}" style="${dlBtnStyle}" title="${escapeHtml(dlBtnTitle)}">${escapeHtml(currentDlText)}</button>
+                        <button class="mh-btn mh-btn-copy" id="mh-copy-${safeId}" title="单击复制直链，按住 Alt + 单击复制 yt-dlp 命令">复制</button>
+                        <button class="mh-btn mh-btn-ytdlp" id="mh-dl-${safeId}"></button>
                     </div>
                 </div>
             `);
 
-            // 使用 textContent / title 属性安全写入标题，避免特殊字符截断或 HTML 注入
-            const titleEl = card.querySelector('.mh-card-title');
-            const displayTitle = String(media.title || '未知媒体资源');
-            titleEl.textContent = displayTitle;
-            titleEl.title = displayTitle;
-
-            let downloadExt = "%(ext)s";
-            if (!media.isLive) {
-                if (media.ext === 'm4s') {
-                    downloadExt = media.type === 'audio' ? 'm4a' : 'mp4';
-                } else if (media.ext === 'mpd') {
-                    downloadExt = 'mp4';
-                }
-            }
-
-            const btnCopy = card.querySelector(`#mh-copy-${media.id}`);
+            const btnCopy = card.querySelector('.mh-btn-copy');
             btnCopy.onclick = (e) => {
-                const isAlt = e.altKey;
-                if (isAlt) {
-                    const { copyArgs } = buildYtDlpArgs(media, downloadExt);
-
+                const cur = card._mhMedia;
+                if (!cur || cur._isRestoredTask) return;
+                const downloadExt = card._mhDownloadExt || '%(ext)s';
+                if (e.altKey) {
+                    const { copyArgs } = buildYtDlpArgs(cur, downloadExt);
                     GM_setClipboard(`yt-dlp ${copyArgs}`);
-                    media._copyText = "Copied";
+                    cur._copyText = "Copied";
                     window.getSelection().removeAllRanges();
                 } else {
-                    GM_setClipboard(media.url);
-                    media._copyText = "成功";
+                    GM_setClipboard(cur.url);
+                    cur._copyText = "成功";
                 }
+                cur._copyUntil = Date.now() + 2000;
+                btnCopy.textContent = cur._copyText;
 
-                media._copyUntil = Date.now() + 2000;
-                btnCopy.innerText = media._copyText;
-
-                if (media._copyTimer) clearTimeout(media._copyTimer);
-                media._copyTimer = setTimeout(() => {
-                    const btn = shadowRoot ? shadowRoot.getElementById(`mh-copy-${media.id}`) : null;
-                    if (btn) btn.innerText = "复制";
+                if (cur._copyTimer) clearTimeout(cur._copyTimer);
+                cur._copyTimer = setTimeout(() => {
+                    const btn = shadowRoot ? shadowRoot.getElementById(`mh-copy-${cur.id}`) : null;
+                    if (btn) btn.textContent = "复制";
                 }, 2000);
             };
 
-            const btnDl = card.querySelector(`#mh-dl-${media.id}`);
+            const btnDl = card.querySelector('.mh-btn-ytdlp');
             btnDl.onclick = () => {
-                if (media._dlPending) return;
-                media._dlPending = true;
+                const cur = card._mhMedia;
+                if (!cur) return;
+                // 活跃任务：点击「保存」（直播）或「取消」（点播）直接通知后端优雅停止
+                if (cur._activeTaskId) {
+                    if (cur._taskStatus === 'stopping') return;
+                    const stopTid = cur._activeTaskId;
+                    cur._taskStatus = 'stopping';
+                    scheduleRender();
+                    gmPostJson('/stop', { taskId: stopTid, reason: 'user' }, 4000).catch(() => { });
+                    return;
+                }
+
+                if (cur._dlPending) return;
+                cur._dlPending = true;
                 const reqSession = PAGE_SESSION_ID;
-                const { safeTitle, cmdArgs, mode, dedupKey } = buildYtDlpArgs(media, downloadExt);
+                const downloadExt = card._mhDownloadExt || '%(ext)s';
+                const matchedAudio = card._mhMatchedAudio || null;
+                const { safeTitle, cmdArgs, mode, dedupKey } = buildYtDlpArgs(cur, downloadExt);
 
                 const showDlError = (errText) => {
-                    media._dlPending = false;
+                    cur._dlPending = false;
                     if (reqSession !== PAGE_SESSION_ID) return;
-                    media._dlErrUntil = Date.now() + 2000;
-                    media._dlErrText = errText;
+                    cur._dlErrUntil = Date.now() + 2000;
+                    cur._dlErrText = errText;
                     scheduleRender();
 
-                    if (media._dlTimer) clearTimeout(media._dlTimer);
-                    media._dlTimer = setTimeout(() => {
+                    if (cur._dlTimer) clearTimeout(cur._dlTimer);
+                    cur._dlTimer = setTimeout(() => {
                         if (reqSession !== PAGE_SESSION_ID) return;
-                        media._dlErrUntil = 0;
+                        cur._dlErrUntil = 0;
                         scheduleRender();
                     }, 2000);
                 };
 
+                const displayResMeta = (cur.width > 0 && cur.height > 0)
+                    ? getResolution(cur.width, cur.height)
+                    : (cur.resolution || '');
                 const payload = {
                     title: safeTitle,
                     cmdArgs: cmdArgs,
                     mode: mode,
-                    dedupKey: dedupKey
+                    dedupKey: dedupKey,
+                    pageKey: getNormalizedPageKey(window.location.href),
+                    ext: String(cur.ext || ''),
+                    resolution: String(displayResMeta || ''),
+                    duration: (!cur.isLive && isFinite(cur.duration) && cur.duration > 0) ? cur.duration : 0,
+                    isLive: Boolean(cur.isLive),
+                    hasAudioPair: Boolean(matchedAudio && matchedAudio.url)
                 };
                 // 若存在自动配对的音轨，透传给后端执行双轨下载 + ffmpeg 无损合并
                 if (matchedAudio && matchedAudio.url) {
@@ -3126,64 +4992,232 @@
                     url: "http://127.0.0.1:23333/start",
                     timeout: 5000,
                     data: JSON.stringify(payload),
-                    headers: {
-                        "Content-Type": "application/json"
-                    },
+                    headers: { "Content-Type": "application/json" },
                     onload: function (response) {
-                        media._dlPending = false;
+                        cur._dlPending = false;
                         if (reqSession !== PAGE_SESSION_ID) return;
                         if (response.status === 200) {
-                            media._dlUntil = Date.now() + 500;
-                            scheduleRender();
-
-                            if (media._dlTimer) clearTimeout(media._dlTimer);
-                            media._dlTimer = setTimeout(() => {
-                                media._dlUntil = 0;
-                                if (reqSession !== PAGE_SESSION_ID) return;
+                            let taskId = '';
+                            try {
+                                const parsed = JSON.parse(response.responseText || '{}');
+                                if (parsed && parsed.taskId) taskId = String(parsed.taskId);
+                            } catch (e) { }
+                            if (taskId) {
+                                cur._activeTaskId = taskId;
+                                cur._taskStatus = 'starting';
+                                cur._taskProgress = 0;
+                                cur._taskElapsedSec = 0;
+                                cur._taskStartAt = Date.now();
+                                ensureTaskPolling();
                                 scheduleRender();
-                                // 进度与停止操作统一交由 Win11 右侧系统通知中心托管，提交成功后静默收起面板
-                                if (STATE.isPopupOpen) {
-                                    togglePopup();
-                                }
-                            }, 500);
+                                // 950ms 后将「录制中/下载中」过渡为可点击的「保存/取消」
+                                if (cur._dlTimer) clearTimeout(cur._dlTimer);
+                                cur._dlTimer = setTimeout(() => {
+                                    if (reqSession !== PAGE_SESSION_ID || !cur._activeTaskId) return;
+                                    if (cur._taskStatus === 'starting') {
+                                        cur._taskStatus = cur.isLive ? 'recording' : 'downloading';
+                                    }
+                                    scheduleRender();
+                                }, 950);
+                            }
                         } else if (response.status === 409) {
                             showDlError("已录");
                         } else {
                             showDlError("异常");
                         }
                     },
-                    onerror: function () {
-                        showDlError("未连接");
-                    },
-                    ontimeout: function () {
-                        showDlError("超时");
-                    }
+                    onerror: function () { showDlError("未连接"); },
+                    ontimeout: function () { showDlError("超时"); }
                 });
             };
 
-            fragment.appendChild(card);
-        });
+            return card;
+        };
 
-        if (otherList.length > 0) {
-            const toggleBtn = document.createElement('button');
-            toggleBtn.type = 'button';
-            toggleBtn.className = 'mh-fold-toggle';
-            const arrowCls = STATE.showOtherMedia ? 'mh-fold-arrow expanded' : 'mh-fold-arrow';
-            const label = STATE.showOtherMedia
-                ? `收起其他 ${otherList.length} 项`
-                : `显示其他 ${otherList.length} 项`;
-            toggleBtn.innerHTML = safeHTML(
-                `<span>${label}</span><span class="${arrowCls}"><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2 3.5L5 6.5L8 3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`
-            );
-            toggleBtn.onclick = () => {
-                STATE.showOtherMedia = !STATE.showOtherMedia;
-                scheduleRender();
-            };
-            fragment.appendChild(toggleBtn);
+        const patchCardEl = (media) => {
+            const key = String(media.id);
+            let card = existingMap.get(key);
+            if (!card) card = createCardEl(media);
+
+            const hasTask = Boolean(media._activeTaskId);
+            const matchedAudio = findMatchingAudioTrack(media);
+            let downloadExt = "%(ext)s";
+            if (!media.isLive) {
+                if (media.ext === 'm4s') downloadExt = media.type === 'audio' ? 'm4a' : 'mp4';
+                else if (media.ext === 'mpd') downloadExt = 'mp4';
+            }
+            card._mhMedia = media;
+            card._mhMatchedAudio = matchedAudio;
+            card._mhDownloadExt = downloadExt;
+
+            const nextCardCls = media.isPageUrl ? 'mh-card mh-card-page' : 'mh-card';
+            if (card.className !== nextCardCls) card.className = nextCardCls;
+
+            const iconSig = (matchedAudio || media._hasAudioPair) ? 'av' : (media.type === 'video' ? 'v' : 'a');
+            if (card._mhIconSig !== iconSig) {
+                card._mhIconSig = iconSig;
+                const iconEl = card.querySelector('.mh-card-icon');
+                const iconHtml = (matchedAudio || media._hasAudioPair)
+                    ? `${ICONS.audio}${ICONS.video}`
+                    : (media.type === 'video' ? ICONS.video : ICONS.audio);
+                iconEl.innerHTML = safeHTML(iconHtml);
+            }
+
+            const titleEl = card.querySelector('.mh-card-title');
+            const displayTitle = String(media.title || '未知媒体资源');
+            if (titleEl.textContent !== displayTitle) {
+                titleEl.textContent = displayTitle;
+                titleEl.title = displayTitle;
+            }
+
+            const topEl = card.querySelector('.mh-card-top');
+            let tagEl = topEl.querySelector('.mh-card-task-tag');
+            if (hasTask) {
+                const wantLive = Boolean(media.isLive);
+                const safeId = escapeHtml(media.id);
+                const expectedText = wantLive
+                    ? formatTaskElapsed(media._taskElapsedSec || 0)
+                    : `${Math.max(0, Math.min(100, Math.round(Number(media._taskProgress) || 0)))}%`;
+                if (!tagEl || tagEl.classList.contains('live') !== wantLive) {
+                    if (tagEl) tagEl.remove();
+                    tagEl = document.createElement('span');
+                    tagEl.id = `mh-task-tag-${safeId}`;
+                    tagEl.className = wantLive ? 'mh-card-task-tag live' : 'mh-card-task-tag';
+                    tagEl.title = wantLive ? '当前已录制时长' : '当前下载进度';
+                    tagEl.innerHTML = safeHTML(
+                        wantLive
+                            ? `<span class="mh-task-live-dot"></span><span id="mh-task-tag-txt-${safeId}">${expectedText}</span>`
+                            : `<span id="mh-task-tag-txt-${safeId}">${expectedText}</span>`
+                    );
+                    topEl.appendChild(tagEl);
+                } else {
+                    const txtEl = tagEl.querySelector(`#mh-task-tag-txt-${media.id}`);
+                    if (txtEl && txtEl.textContent !== expectedText) txtEl.textContent = expectedText;
+                }
+            } else if (tagEl) {
+                tagEl.remove();
+            }
+
+            const displayRes = (media.width > 0 && media.height > 0)
+                ? getResolution(media.width, media.height)
+                : (media.resolution || '--');
+            const safeExtStr = (typeof media.ext === 'string' && media.ext ? media.ext : 'unknown').toUpperCase();
+            const durText = media.isLive ? 'LIVE' : (!media.isPageUrl ? formatDuration(media.duration) : '--:--');
+            const infoSig = `${media.isLive ? 1 : 0}|${durText}|${displayRes}|${safeExtStr}`;
+            if (card._mhInfoSig !== infoSig) {
+                card._mhInfoSig = infoSig;
+                const durCls = media.isLive ? 'mh-tag-dur mh-tag-live' : 'mh-tag-dur';
+                card.querySelector('.mh-info-group').innerHTML = safeHTML(
+                    `<span class="${durCls}">${durText}</span><span class="mh-tag-txt">${escapeHtml(displayRes)}</span><span class="mh-tag-txt">.${escapeHtml(safeExtStr)}</span>`
+                );
+            }
+
+            const now = Date.now();
+            const btnCopy = card.querySelector('.mh-btn-copy');
+            const currentCopyText = (media._copyUntil && now < media._copyUntil) ? (media._copyText || "成功") : "复制";
+            if (btnCopy.textContent !== currentCopyText) btnCopy.textContent = currentCopyText;
+            const copyDisabled = Boolean(media._isRestoredTask);
+            if (btnCopy.disabled !== copyDisabled) {
+                btnCopy.disabled = copyDisabled;
+                btnCopy.title = copyDisabled
+                    ? '任务自其他页面恢复，待本页资源嗅探完成后可复制'
+                    : '单击复制直链，按住 Alt + 单击复制 yt-dlp 命令';
+            }
+
+            const btnDl = card.querySelector('.mh-btn-ytdlp');
+            let dlBtnTitle = matchedAudio
+                ? "已自动配对最佳音轨，点击下载并后台无损合并为 MP4"
+                : (media.isLive ? "点击开始录制直播（支持在此或系统通知中保存）" : "点击开始下载");
+            let currentDlText = media.isLive ? "录制" : "下载";
+            let dlBtnStyle = "";
+            let dlBtnDisabled = false;
+            if (hasTask) {
+                const inIntro = (now - (media._taskStartAt || 0)) < 950 && media._taskStatus === 'starting';
+                if (media._taskStatus === 'stopping') {
+                    currentDlText = media.isLive ? "保存中" : "取消中";
+                    dlBtnStyle = "background: #868e96 !important;";
+                    dlBtnDisabled = true;
+                } else if (inIntro) {
+                    currentDlText = media.isLive ? "录制中" : "下载中";
+                    dlBtnStyle = "background: #2b8a3e !important;";
+                } else {
+                    currentDlText = media.isLive ? "保存" : "取消";
+                    dlBtnStyle = "background: #e03131 !important;";
+                    dlBtnTitle = media.isLive ? "点击停止录制并保存文件" : "点击取消当前下载任务";
+                }
+            } else if (media._dlErrUntil && now < media._dlErrUntil) {
+                currentDlText = media._dlErrText || "未连接";
+                dlBtnStyle = "background: #e03131 !important;";
+            }
+            if (btnDl.textContent !== currentDlText) btnDl.textContent = currentDlText;
+            if (btnDl.disabled !== dlBtnDisabled) btnDl.disabled = dlBtnDisabled;
+            if (btnDl.title !== dlBtnTitle) btnDl.title = dlBtnTitle;
+            if (card._mhDlStyle !== dlBtnStyle) {
+                card._mhDlStyle = dlBtnStyle;
+                btnDl.style.cssText = dlBtnStyle;
+            }
+
+            return card;
+        };
+
+        const pinnedNodes = pinnedList.map(patchCardEl);
+        const normalNodes = [];
+
+        if (pinnedList.length === 0 && normalList.length === 0 && otherList.length === 0) {
+            let emptyBox = existingMap.get('__empty__');
+            if (!emptyBox) {
+                emptyBox = document.createElement('div');
+                emptyBox.dataset.mhKey = '__empty__';
+                emptyBox.className = 'mh-empty-box';
+                emptyBox.innerHTML = safeHTML(`
+                    <div class="mh-empty-icon"><svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/><path d="M8.5 11h5"/></svg></div>
+                    <div class="mh-empty-title">暂未嗅探到可下载资源</div>
+                    <div class="mh-empty-sub">可点击下方「开始」刷新捕捉媒体流</div>
+                `);
+            }
+            normalNodes.push(emptyBox);
         }
 
-        container.textContent = '';
-        container.appendChild(fragment);
+        normalList.forEach(m => normalNodes.push(patchCardEl(m)));
+
+        if (otherList.length > 0) {
+            let toggleBtn = existingMap.get('__fold__');
+            if (!toggleBtn) {
+                toggleBtn = document.createElement('button');
+                toggleBtn.type = 'button';
+                toggleBtn.dataset.mhKey = '__fold__';
+                toggleBtn.className = 'mh-fold-toggle';
+                toggleBtn.onclick = () => {
+                    STATE.showOtherMedia = !STATE.showOtherMedia;
+                    scheduleRender();
+                };
+            }
+            const foldSig = `${STATE.showOtherMedia ? 1 : 0}|${otherList.length}`;
+            if (toggleBtn._mhFoldSig !== foldSig) {
+                toggleBtn._mhFoldSig = foldSig;
+                const arrowCls = STATE.showOtherMedia ? 'mh-fold-arrow expanded' : 'mh-fold-arrow';
+                const label = STATE.showOtherMedia
+                    ? `收起其他 ${otherList.length} 项`
+                    : `显示其他 ${otherList.length} 项`;
+                toggleBtn.innerHTML = safeHTML(
+                    `<span>${label}</span><span class="${arrowCls}"><svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2 3.5L5 6.5L8 3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`
+                );
+            }
+            normalNodes.push(toggleBtn);
+        }
+
+        if (pinnedContainer) {
+            syncChildrenInOrder(pinnedContainer, pinnedNodes);
+            const hasPinned = pinnedNodes.length > 0;
+            const nextDisplay = hasPinned ? 'block' : 'none';
+            if (pinnedContainer.style.display !== nextDisplay) {
+                pinnedContainer.style.display = nextDisplay;
+            }
+            container.classList.toggle('has-pinned', hasPinned);
+            container.style.display = (hasPinned && normalNodes.length === 0) ? 'none' : '';
+        }
+
+        syncChildrenInOrder(container, normalNodes);
     }
 
     const runTextExtractors = (sessionId) => {
@@ -3289,10 +5323,26 @@
                 STATE.sniffedUrls.clear();
                 INTERCEPTED_TEXTS.clear();
                 ACTIVE_VIDEO_INFO = { duration: 0, width: 0, height: 0, updatedAt: 0, isLive: false };
+                stopTaskPolling();
+                clearCacheSession(true);
+                CACHE_STATE.tracks = [];
+                CACHE_STATE.selectedVideoId = '';
+                CACHE_STATE.selectedAudioId = '';
+                CACHE_STATE.trackSeqCounter = { v: 0, a: 0 };
+                CACHE_STATE.message = '';
+                CACHE_STATE.messageType = '';
 
                 if (IS_TOP && isKnownYtDlpSite()) {
                     addMedia(createPageMediaItem());
                 }
+                syncActiveTasksFromServer(true);
+                // B站等 SPA 后退常伴随二次 replaceState，延迟 400ms 再兜底对账一次防首次回填被清空
+                if (spaResyncTimer) clearTimeout(spaResyncTimer);
+                const spaSession = PAGE_SESSION_ID;
+                spaResyncTimer = setTimeout(() => {
+                    spaResyncTimer = null;
+                    if (PAGE_SESSION_ID === spaSession) syncActiveTasksFromServer(true);
+                }, 400);
 
                 updateButtonVisibility();
 
@@ -3330,6 +5380,12 @@
         window.addEventListener('hashchange', handleUrlChange);
         window.addEventListener('yt-navigate-finish', handleUrlChange);
         window.addEventListener('spfdone', handleUrlChange);
+        // 浏览器前进/后退走 bfcache 恢复时重新对账活跃任务
+        window.addEventListener('pageshow', () => {
+            if (!IS_TOP) return;
+            handleUrlChange();
+            syncActiveTasksFromServer(true);
+        });
 
         // 兜底检测 SPA 路由变化，避免框架提前缓存 pushState 导致切页漏重置
         if (IS_TOP && !urlCheckTimer) {

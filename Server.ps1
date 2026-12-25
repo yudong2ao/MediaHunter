@@ -1,4 +1,4 @@
-﻿# Server.ps1 v2.2 纯净无跨域 + 任务状态管理 + 原生 StopTask.exe 编译与协议自动注册
+﻿# Server.ps1 v2.6 纯净无跨域 + 任务状态管理 + 原生 StopTask.exe + 缓存流式写盘与通用 Win11 通知 + 跨页卡片快照透传
 # 兼容基线：Windows PowerShell 5.1 / UTF-8 with BOM
 
 $port = 23333
@@ -14,13 +14,164 @@ try {
 
 $workerPath = Join-Path $PSScriptRoot "Worker.ps1"
 $taskDir = Join-Path $PSScriptRoot "runtime\tasks"
+$cacheRootDir = Join-Path $PSScriptRoot "runtime\cache"
 if (-not (Test-Path -Path $taskDir)) {
     New-Item -ItemType Directory -Path $taskDir -Force -ErrorAction SilentlyContinue | Out-Null
+}
+if (-not (Test-Path -Path $cacheRootDir)) {
+    New-Item -ItemType Directory -Path $cacheRootDir -Force -ErrorAction SilentlyContinue | Out-Null
 }
 
 $activeStatuses = @("starting", "waiting", "downloading", "recording", "stopping", "postprocess")
 $dangerousArgs = @("--exec", "--postprocessor-args", "--config-location", "--cookies-from-browser", "--netrc", "--downloader", "--downloader-args")
-$taskIdPattern = '^mh_(?:dl|live)_[0-9a-f]{8}$'
+$taskIdPattern = '^mh_(?:dl|live|cache)_[0-9a-f]{8}$'
+$cacheIdPattern = '^mh_cache_[0-9a-f]{8}$'
+$trackIdPattern = '^[va]_\d{1,3}$'
+$MAX_CACHE_CHUNK_BYTES = 16777216 # 16MB 单块上限
+$iconPath = Join-Path $PSScriptRoot "icon.png"
+$toastAppId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+$script:CacheToastState = @{}
+
+function Format-CacheSize {
+    param([long]$Bytes)
+    if ($Bytes -lt 1024) { return "$Bytes B" }
+    if ($Bytes -lt 1048576) { return ("{0:0.0}KB" -f ($Bytes / 1024.0)) }
+    if ($Bytes -lt 1073741824) { return ("{0:0.0}MB" -f ($Bytes / 1048576.0)) }
+    return ("{0:0.00}GB" -f ($Bytes / 1073741824.0))
+}
+
+# 发送缓存捕捉 Win11 通知（带「保存合并」原生协议按钮，与 Worker.ps1 共用 Tag/Group 实现原地替换）
+function Send-CacheToast {
+    param(
+        [string]$CacheId,
+        [string]$Title,
+        [string]$ProgressStatus
+    )
+    try {
+        [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+        [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null
+
+        $statusText = [System.Security.SecurityElement]::Escape("开始缓存捕捉（点 ∨ 保存合并）")
+        $titleText = [System.Security.SecurityElement]::Escape($Title)
+        $actionLabel = [System.Security.SecurityElement]::Escape("保存合并")
+        $actionUri = [System.Security.SecurityElement]::Escape("mediahunter://cache_merge?cacheId=$CacheId")
+        $isoTime = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+
+        $xmlString = "<toast displayTimestamp=`"$isoTime`"><visual><binding template=`"ToastGeneric`">"
+        $xmlString += "<text hint-maxLines=`"1`" hint-wrap=`"false`">$statusText</text>"
+        $xmlString += "<text hint-maxLines=`"1`" hint-wrap=`"true`">$titleText</text>"
+        if ([System.IO.File]::Exists($iconPath)) {
+            $safeIcon = [System.Security.SecurityElement]::Escape("file:///" + $iconPath.Replace('\', '/'))
+            $xmlString += "<image placement=`"appLogoOverride`" src=`"$safeIcon`" />"
+        }
+        $xmlString += "<progress status=`"{progressStatus}`" value=`"indeterminate`" />"
+        $xmlString += "</binding></visual>"
+        $xmlString += "<actions><action content=`"$actionLabel`" arguments=`"$actionUri`" activationType=`"protocol`" /></actions>"
+        $xmlString += "<audio silent=`"true`"/></toast>"
+
+        $xmlDoc = New-Object Windows.Data.Xml.Dom.XmlDocument
+        $xmlDoc.LoadXml($xmlString)
+
+        $toast = [Windows.UI.Notifications.ToastNotification]::new($xmlDoc)
+        $toastData = [Windows.UI.Notifications.NotificationData]::new()
+        $dictType = [System.Collections.Generic.IDictionary[string, string]]
+        $indexer = $dictType.GetProperty("Item")
+        $indexer.SetValue($toastData.Values, $ProgressStatus, [object[]]@("progressStatus"))
+        $toastData.SequenceNumber = [uint32]0
+        $toast.Data = $toastData
+        $toast.Tag = $CacheId.Substring(0, [math]::Min($CacheId.Length, 64))
+        $toast.Group = "MediaHunter"
+        $toast.SuppressPopup = $false
+
+        $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($toastAppId)
+        $notifier.Show($toast)
+    } catch {}
+}
+
+function Update-CacheToastStatus {
+    param(
+        [string]$CacheId,
+        [string]$Status,
+        [int]$Seq
+    )
+    try {
+        [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+        $data = [Windows.UI.Notifications.NotificationData]::new()
+        $dictType = [System.Collections.Generic.IDictionary[string, string]]
+        $indexer = $dictType.GetProperty("Item")
+        $indexer.SetValue($data.Values, $Status, [object[]]@("progressStatus"))
+        $data.SequenceNumber = [uint32]([math]::Max(1, $Seq))
+        $safeTag = $CacheId.Substring(0, [math]::Min($CacheId.Length, 64))
+        $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($toastAppId)
+        [void]$notifier.Update($data, $safeTag, "MediaHunter")
+    } catch {}
+}
+
+function Remove-CacheToast {
+    param([string]$CacheId)
+    try {
+        [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+        $safeTag = $CacheId.Substring(0, [math]::Min($CacheId.Length, 64))
+        [Windows.UI.Notifications.ToastNotificationManager]::History.Remove($safeTag, "MediaHunter", $toastAppId)
+    } catch {}
+}
+
+# 发送轻量通用 Win11 通知（用于后台捕捉失败等状态提示）
+function Send-SimpleToast {
+    param(
+        [string]$Title,
+        [string]$Body
+    )
+    try {
+        [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+        [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null
+        $safeTitle = [System.Security.SecurityElement]::Escape($Title)
+        $safeBody = [System.Security.SecurityElement]::Escape($Body)
+        $xmlString = "<toast><visual><binding template=`"ToastGeneric`">"
+        $xmlString += "<text hint-maxLines=`"1`" hint-wrap=`"false`">$safeTitle</text>"
+        if (-not [string]::IsNullOrWhiteSpace($safeBody)) {
+            $xmlString += "<text hint-maxLines=`"2`" hint-wrap=`"true`">$safeBody</text>"
+        }
+        if ([System.IO.File]::Exists($iconPath)) {
+            $safeIcon = [System.Security.SecurityElement]::Escape("file:///" + $iconPath.Replace('\', '/'))
+            $xmlString += "<image placement=`"appLogoOverride`" src=`"$safeIcon`" />"
+        }
+        $xmlString += "</binding></visual></toast>"
+        $xmlDoc = New-Object Windows.Data.Xml.Dom.XmlDocument
+        $xmlDoc.LoadXml($xmlString)
+        $toast = [Windows.UI.Notifications.ToastNotification]::new($xmlDoc)
+        $toast.Tag = "mh_msg_" + ([guid]::NewGuid().ToString("N").Substring(0, 8))
+        $toast.Group = "MediaHunter"
+        $toast.ExpirationTime = [System.DateTimeOffset]::Now.AddHours(6)
+        $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($toastAppId)
+        $notifier.Show($toast)
+    } catch {}
+}
+
+# 清理超过 6 小时未更新的过期孤儿缓存目录，防止页面崩溃后残留占盘
+function Clear-ExpiredCacheDirs {
+    if (-not (Test-Path -LiteralPath $cacheRootDir)) { return }
+    try {
+        $expireBefore = (Get-Date).AddHours(-6)
+        $dirs = Get-ChildItem -LiteralPath $cacheRootDir -Directory -ErrorAction SilentlyContinue
+        foreach ($d in $dirs) {
+            if ($d.Name -match $cacheIdPattern -and $d.LastWriteTime -lt $expireBefore) {
+                Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {}
+}
+
+# 生成缓存轨道对应磁盘路径（仅放行白名单扩展名）
+function Resolve-CacheTrackFile {
+    param(
+        [string]$CacheDir,
+        [string]$TrackId,
+        [string]$Ext
+    )
+    $safeExt = if ($Ext -match '^(?:mp4|m4a|webm|mkv|ts|flv|aac|ogg)$') { $Ext } else { "mp4" }
+    return Join-Path $CacheDir "${TrackId}.${safeExt}"
+}
 
 function Send-JsonResponse {
     param(
@@ -112,12 +263,25 @@ function Get-TaskSnapshots {
                 $elapsed = [int][math]::Max(0, ($now - $startedAt).TotalSeconds)
             }
 
+            $isLiveVal = $false
+            if ($null -ne $snap.isLive) { try { $isLiveVal = [bool]$snap.isLive } catch {} }
+            $durVal = 0.0
+            if ($null -ne $snap.duration) { try { $durVal = [double]$snap.duration } catch {} }
+            $hasAudioPairVal = $false
+            if ($null -ne $snap.hasAudioPair) { try { $hasAudioPairVal = [bool]$snap.hasAudioPair } catch {} }
+
             $sortRank = if ($isActive) { 0 } else { 1 }
             [void]$items.Add([pscustomobject]@{
                 taskId = [string]$snap.taskId
                 dedupKey = [string]$snap.dedupKey
+                pageKey = [string]$snap.pageKey
                 title = [string]$snap.title
                 mode = [string]$snap.mode
+                ext = [string]$snap.ext
+                resolution = [string]$snap.resolution
+                duration = $durVal
+                isLive = $isLiveVal
+                hasAudioPair = $hasAudioPairVal
                 status = [string]$snap.status
                 workerPid = [int]$snap.workerPid
                 ytdlpPid = [int]$snap.ytdlpPid
@@ -143,8 +307,14 @@ function Get-TaskSnapshots {
         [void]$cleanList.Add([ordered]@{
             taskId = $it.taskId
             dedupKey = $it.dedupKey
+            pageKey = $it.pageKey
             title = $it.title
             mode = $it.mode
+            ext = $it.ext
+            resolution = $it.resolution
+            duration = $it.duration
+            isLive = $it.isLive
+            hasAudioPair = $it.hasAudioPair
             status = $it.status
             workerPid = $it.workerPid
             ytdlpPid = $it.ytdlpPid
@@ -216,8 +386,9 @@ function Register-MediaHunterProtocol {
 }
 
 Register-MediaHunterProtocol
+Clear-ExpiredCacheDirs
 
-Write-Host "MediaHunter Server v2.2 is listening on port $port..." -ForegroundColor Green
+Write-Host "MediaHunter Server v2.5 is listening on port $port..." -ForegroundColor Green
 
 while ($listener.IsListening) {
     try {
@@ -233,12 +404,90 @@ while ($listener.IsListening) {
         }
 
         try {
+            $path = $request.Url.AbsolutePath.TrimEnd('/')
+            if ([string]::IsNullOrEmpty($path)) { $path = "/" }
+
+            # 二进制缓存分片直写路由：必须绕开 UTF-8 StreamReader，直接从 Socket 流式拷贝到磁盘
+            if ($path -eq "/cache/chunk") {
+                $cacheId = if ($request.Headers["X-Cache-Id"]) { $request.Headers["X-Cache-Id"].Trim() } else { "" }
+                $trackId = if ($request.Headers["X-Track-Id"]) { $request.Headers["X-Track-Id"].Trim() } else { "" }
+                $rawExt = if ($request.Headers["X-Track-Ext"]) { $request.Headers["X-Track-Ext"].Trim().ToLower() } else { "mp4" }
+                $resetFlag = if ($request.Headers["X-Reset"]) { $request.Headers["X-Reset"].Trim() } else { "0" }
+
+                if ($cacheId -notmatch $cacheIdPattern -or $trackId -notmatch $trackIdPattern) {
+                    Send-JsonResponse -Response $response -StatusCode 400 -JsonBody '{"status":"error","message":"invalid cacheId or trackId"}'
+                    $response.Close()
+                    continue
+                }
+                if ($request.ContentLength64 -gt $MAX_CACHE_CHUNK_BYTES) {
+                    Send-JsonResponse -Response $response -StatusCode 413 -JsonBody '{"status":"error","message":"chunk too large"}'
+                    $response.Close()
+                    continue
+                }
+
+                $targetCacheDir = Join-Path $cacheRootDir $cacheId
+                $metaPath = Join-Path $targetCacheDir "meta.json"
+                if (-not (Test-Path -LiteralPath $metaPath)) {
+                    Send-JsonResponse -Response $response -StatusCode 404 -JsonBody '{"status":"error","message":"cache session not found"}'
+                    $response.Close()
+                    continue
+                }
+
+                $safeExt = if ($rawExt -match '^(?:mp4|m4a|webm|mkv|ts|flv|aac|ogg)$') { $rawExt } else { "mp4" }
+                $trackFile = Resolve-CacheTrackFile -CacheDir $targetCacheDir -TrackId $trackId -Ext $safeExt
+
+                $fileMode = if ($resetFlag -eq "1") { [System.IO.FileMode]::Create } else { [System.IO.FileMode]::Append }
+                $totalWritten = [long]0
+                $tooLarge = $false
+                $fs = $null
+                try {
+                    $fs = New-Object System.IO.FileStream($trackFile, $fileMode, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+                    $buf = New-Object byte[] 65536
+                    while ($true) {
+                        $read = $request.InputStream.Read($buf, 0, $buf.Length)
+                        if ($read -le 0) { break }
+                        $totalWritten += $read
+                        if ($totalWritten -gt $MAX_CACHE_CHUNK_BYTES) {
+                            $tooLarge = $true
+                            break
+                        }
+                        $fs.Write($buf, 0, $read)
+                    }
+                    $fs.Flush()
+                } finally {
+                    if ($null -ne $fs) { $fs.Dispose() }
+                }
+
+                if ($tooLarge) {
+                    Send-JsonResponse -Response $response -StatusCode 413 -JsonBody '{"status":"error","message":"chunk exceeded 16MB"}'
+                    $response.Close()
+                    continue
+                }
+
+                # 刷新目录时间戳，并节流原地更新 Win11 通知中的已捕获体积
+                try { (Get-Item -LiteralPath $targetCacheDir).LastWriteTime = Get-Date } catch {}
+                if (-not $script:CacheToastState.ContainsKey($cacheId)) {
+                    $script:CacheToastState[$cacheId] = @{ bytes = [long]0; seq = 0; lastAt = [datetime]::MinValue }
+                }
+                $ts = $script:CacheToastState[$cacheId]
+                $ts.bytes = [long]$ts.bytes + $totalWritten
+                $nowToast = Get-Date
+                if (($nowToast - $ts.lastAt).TotalSeconds -ge 2) {
+                    $ts.lastAt = $nowToast
+                    $ts.seq = [int]$ts.seq + 1
+                    $sizeStr = Format-CacheSize -Bytes ([long]$ts.bytes)
+                    Update-CacheToastStatus -CacheId $cacheId -Status "已捕获 $sizeStr" -Seq $ts.seq
+                }
+
+                $okChunk = (@{ status = "ok"; writtenBytes = $totalWritten } | ConvertTo-Json -Compress)
+                Send-JsonResponse -Response $response -StatusCode 200 -JsonBody $okChunk
+                $response.Close()
+                continue
+            }
+
             $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
             $rawBody = $reader.ReadToEnd()
             $reader.Close()
-
-            $path = $request.Url.AbsolutePath.TrimEnd('/')
-            if ([string]::IsNullOrEmpty($path)) { $path = "/" }
 
             if ($path -eq "/" -or $path -eq "/start") {
                 if ([string]::IsNullOrWhiteSpace($rawBody)) {
@@ -281,6 +530,42 @@ while ($listener.IsListening) {
                     $dedupKey = ([string]$reqObj.dedupKey).Trim()
                 }
 
+                # 接收可选的跨标签页卡片恢复快照字段（旧客户端不传时保持默认值）
+                $pageKey = ""
+                if ($null -ne $reqObj.pageKey) {
+                    $pk = ([string]$reqObj.pageKey).Trim()
+                    if ($pk.Length -gt 512) { $pk = $pk.Substring(0, 512) }
+                    $pageKey = $pk
+                }
+                $metaExt = ""
+                if ($null -ne $reqObj.ext) {
+                    $candExt = ([string]$reqObj.ext).Trim().ToLower()
+                    if ($candExt -match '^[a-z0-9]{1,12}$') { $metaExt = $candExt }
+                }
+                $metaResolution = ""
+                if ($null -ne $reqObj.resolution) {
+                    $candRes = ([string]$reqObj.resolution).Trim()
+                    if ($candRes.Length -gt 32) { $candRes = $candRes.Substring(0, 32) }
+                    $metaResolution = $candRes
+                }
+                $metaDuration = 0.0
+                if ($null -ne $reqObj.duration) {
+                    try {
+                        $candDur = [double]$reqObj.duration
+                        if (-not [double]::IsNaN($candDur) -and -not [double]::IsInfinity($candDur) -and $candDur -gt 0) {
+                            $metaDuration = $candDur
+                        }
+                    } catch {}
+                }
+                $metaIsLive = ($mode -eq "live")
+                if ($null -ne $reqObj.isLive) {
+                    try { $metaIsLive = ([bool]$reqObj.isLive) -or ($mode -eq "live") } catch {}
+                }
+                $metaHasAudioPair = $false
+                if ($null -ne $reqObj.hasAudioPair) {
+                    try { $metaHasAudioPair = [bool]$reqObj.hasAudioPair } catch {}
+                }
+
                 # 重复录制/下载拦截（仅对同 dedupKey 的活跃任务拦截）
                 $dupHandled = $false
                 if (-not [string]::IsNullOrWhiteSpace($dedupKey)) {
@@ -313,8 +598,14 @@ while ($listener.IsListening) {
                 $initSnap = [ordered]@{
                     taskId = $taskId
                     dedupKey = $dedupKey
+                    pageKey = $pageKey
                     title = $title
                     mode = $mode
+                    ext = $metaExt
+                    resolution = $metaResolution
+                    duration = $metaDuration
+                    isLive = $metaIsLive
+                    hasAudioPair = $metaHasAudioPair
                     status = "starting"
                     workerPid = 0
                     ytdlpPid = 0
@@ -349,9 +640,15 @@ while ($listener.IsListening) {
                 $workerPayloadObj = [ordered]@{
                     taskId = $taskId
                     dedupKey = $dedupKey
+                    pageKey = $pageKey
                     title = $title
                     cmdArgs = [string]$reqObj.cmdArgs
                     mode = $mode
+                    ext = $metaExt
+                    resolution = $metaResolution
+                    duration = $metaDuration
+                    isLive = $metaIsLive
+                    hasAudioPair = $metaHasAudioPair
                     audioUrl = $audioUrl
                 }
                 $workerPayloadJson = $workerPayloadObj | ConvertTo-Json -Compress
@@ -421,6 +718,165 @@ while ($listener.IsListening) {
 
                 $resJson = (@{ status = "stopping"; taskId = $targetId } | ConvertTo-Json -Compress)
                 Send-JsonResponse -Response $response -StatusCode 200 -JsonBody $resJson
+            } elseif ($path -eq "/cache/open") {
+                Clear-ExpiredCacheDirs
+                $reqObj = if (-not [string]::IsNullOrWhiteSpace($rawBody)) { $rawBody | ConvertFrom-Json } else { $null }
+                $title = if ($null -ne $reqObj -and -not [string]::IsNullOrWhiteSpace($reqObj.title)) { [string]$reqObj.title } else { "未命名缓存视频" }
+                $cacheId = "mh_cache_" + ([guid]::NewGuid().ToString("N").Substring(0, 8))
+                $targetCacheDir = Join-Path $cacheRootDir $cacheId
+                New-Item -ItemType Directory -Path $targetCacheDir -Force -ErrorAction Stop | Out-Null
+
+                $metaObj = [ordered]@{
+                    cacheId = $cacheId
+                    title = $title
+                    createdAt = (Get-Date).ToString("o")
+                }
+                Write-AtomicJson -TargetPath (Join-Path $targetCacheDir "meta.json") -Data $metaObj
+                $script:CacheToastState[$cacheId] = @{ bytes = [long]0; seq = 0; lastAt = (Get-Date) }
+                Send-CacheToast -CacheId $cacheId -Title $title -ProgressStatus "已捕获 0 B"
+
+                $resJson = (@{ status = "ok"; cacheId = $cacheId } | ConvertTo-Json -Compress)
+                Send-JsonResponse -Response $response -StatusCode 200 -JsonBody $resJson
+            } elseif ($path -eq "/cache/finish") {
+                if ([string]::IsNullOrWhiteSpace($rawBody)) {
+                    Send-JsonResponse -Response $response -StatusCode 400 -JsonBody '{"status":"error","message":"empty body"}'
+                    $response.Close()
+                    continue
+                }
+                $finReq = $rawBody | ConvertFrom-Json
+                $cacheId = if ($null -ne $finReq.cacheId) { ([string]$finReq.cacheId).Trim() } else { "" }
+                $action = if ($null -ne $finReq.action) { ([string]$finReq.action).Trim().ToLower() } else { "" }
+                if ($cacheId -notmatch $cacheIdPattern -or ($action -ne "merge" -and $action -ne "discard")) {
+                    Send-JsonResponse -Response $response -StatusCode 400 -JsonBody '{"status":"error","message":"invalid cache finish params"}'
+                    $response.Close()
+                    continue
+                }
+
+                $targetCacheDir = Join-Path $cacheRootDir $cacheId
+                if ($action -eq "discard") {
+                    if (Test-Path -LiteralPath $targetCacheDir) {
+                        Remove-Item -LiteralPath $targetCacheDir -Recurse -Force -ErrorAction SilentlyContinue
+                    }
+                    if ($script:CacheToastState.ContainsKey($cacheId)) { $script:CacheToastState.Remove($cacheId) }
+                    Remove-CacheToast -CacheId $cacheId
+                    Send-JsonResponse -Response $response -StatusCode 200 -JsonBody '{"status":"ok","action":"discard"}'
+                    $response.Close()
+                    continue
+                }
+
+                # 防重：若已由通知中心或网页提交合并任务，直接幂等返回成功
+                $taskJsonPath = Join-Path $taskDir "$cacheId.json"
+                if (Test-Path -LiteralPath $taskJsonPath) {
+                    $okDup = (@{ status = "ok"; taskId = $cacheId; action = "merge"; duplicate = $true } | ConvertTo-Json -Compress)
+                    Send-JsonResponse -Response $response -StatusCode 200 -JsonBody $okDup
+                    $response.Close()
+                    continue
+                }
+
+                if (-not (Test-Path -LiteralPath $targetCacheDir)) {
+                    Send-JsonResponse -Response $response -StatusCode 404 -JsonBody '{"status":"error","message":"cache session not found"}'
+                    $response.Close()
+                    continue
+                }
+
+                $videoTrackId = if ($null -ne $finReq.videoTrackId) { ([string]$finReq.videoTrackId).Trim() } else { "" }
+                $audioTrackId = if ($null -ne $finReq.audioTrackId) { ([string]$finReq.audioTrackId).Trim() } else { "" }
+                if (-not [string]::IsNullOrWhiteSpace($videoTrackId) -and $videoTrackId -notmatch $trackIdPattern) { $videoTrackId = "" }
+                if (-not [string]::IsNullOrWhiteSpace($audioTrackId) -and $audioTrackId -notmatch $trackIdPattern) { $audioTrackId = "" }
+
+                # 若由 Win11 通知中心直接触发（未传轨道 ID），自动选取目录内体积最大的 v_* 与 a_* 轨道
+                if ([string]::IsNullOrWhiteSpace($videoTrackId) -and [string]::IsNullOrWhiteSpace($audioTrackId)) {
+                    $allTrackFiles = Get-ChildItem -LiteralPath $targetCacheDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }
+                    $bestV = $allTrackFiles | Where-Object { $_.BaseName -match '^v_\d{1,3}$' } | Sort-Object Length -Descending | Select-Object -First 1
+                    $bestA = $allTrackFiles | Where-Object { $_.BaseName -match '^a_\d{1,3}$' } | Sort-Object Length -Descending | Select-Object -First 1
+                    if ($null -ne $bestV) { $videoTrackId = $bestV.BaseName }
+                    if ($null -ne $bestA) { $audioTrackId = $bestA.BaseName }
+                }
+
+                if ([string]::IsNullOrWhiteSpace($videoTrackId) -and [string]::IsNullOrWhiteSpace($audioTrackId)) {
+                    Send-JsonResponse -Response $response -StatusCode 400 -JsonBody '{"status":"error","message":"no track selected"}'
+                    $response.Close()
+                    continue
+                }
+                if ($script:CacheToastState.ContainsKey($cacheId)) { $script:CacheToastState.Remove($cacheId) }
+
+                $title = "未命名缓存视频"
+                if (-not [string]::IsNullOrWhiteSpace($finReq.title)) {
+                    $title = [string]$finReq.title
+                } else {
+                    $metaPath = Join-Path $targetCacheDir "meta.json"
+                    if (Test-Path -LiteralPath $metaPath) {
+                        try {
+                            $metaSnap = [System.IO.File]::ReadAllText($metaPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+                            if (-not [string]::IsNullOrWhiteSpace($metaSnap.title)) { $title = [string]$metaSnap.title }
+                        } catch {}
+                    }
+                }
+
+                $taskId = $cacheId
+                $nowIso = (Get-Date).ToString("o")
+                $taskJsonPath = Join-Path $taskDir "$taskId.json"
+                $initSnap = [ordered]@{
+                    taskId = $taskId
+                    dedupKey = "cache:$cacheId"
+                    title = $title
+                    mode = "cache_mux"
+                    status = "postprocess"
+                    workerPid = 0
+                    ytdlpPid = 0
+                    startedAt = $nowIso
+                    updatedAt = $nowIso
+                    elapsedSec = 0
+                    progressPercent = 100
+                    sizeText = ""
+                    speedText = ""
+                    bitrateText = ""
+                    fragText = ""
+                    stopReason = ""
+                    outputFile = ""
+                }
+                Write-AtomicJson -TargetPath $taskJsonPath -Data $initSnap
+
+                $workerPayloadObj = [ordered]@{
+                    taskId = $taskId
+                    dedupKey = "cache:$cacheId"
+                    title = $title
+                    cmdArgs = ""
+                    mode = "cache_mux"
+                    cacheId = $cacheId
+                    videoTrackId = $videoTrackId
+                    audioTrackId = $audioTrackId
+                }
+                $workerPayloadJson = $workerPayloadObj | ConvertTo-Json -Compress
+                $base64Payload = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($workerPayloadJson))
+                $argumentList = @(
+                    "-NoProfile",
+                    "-ExecutionPolicy", "Bypass",
+                    "-WindowStyle", "Hidden",
+                    "-File", $workerPath,
+                    $base64Payload
+                )
+                $workerProc = Start-Process powershell.exe -ArgumentList $argumentList -WindowStyle Hidden -PassThru
+                if ($null -ne $workerProc) {
+                    $initSnap.workerPid = [int]$workerProc.Id
+                    try { Write-AtomicJson -TargetPath $taskJsonPath -Data $initSnap } catch {}
+                }
+
+                $okFin = (@{ status = "ok"; taskId = $taskId; action = "merge" } | ConvertTo-Json -Compress)
+                Send-JsonResponse -Response $response -StatusCode 200 -JsonBody $okFin
+            } elseif ($path -eq "/notify") {
+                if ([string]::IsNullOrWhiteSpace($rawBody)) {
+                    Send-JsonResponse -Response $response -StatusCode 400 -JsonBody '{"status":"error","message":"empty body"}'
+                    $response.Close()
+                    continue
+                }
+                $nReq = $rawBody | ConvertFrom-Json
+                $nTitle = if ($null -ne $nReq.title) { ([string]$nReq.title).Trim() } else { "媒体猎手" }
+                $nBody = if ($null -ne $nReq.body) { ([string]$nReq.body).Trim() } else { "" }
+                if ($nTitle.Length -gt 80) { $nTitle = $nTitle.Substring(0, 80) }
+                if ($nBody.Length -gt 200) { $nBody = $nBody.Substring(0, 200) }
+                Send-SimpleToast -Title $nTitle -Body $nBody
+                Send-JsonResponse -Response $response -StatusCode 200 -JsonBody '{"status":"ok"}'
             } else {
                 Send-JsonResponse -Response $response -StatusCode 404 -JsonBody '{"status":"error","message":"not found"}'
             }
