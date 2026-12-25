@@ -425,7 +425,7 @@ function Register-MediaHunterProtocol {
 Register-MediaHunterProtocol
 Clear-ExpiredCacheDirs
 
-Write-Host "MediaHunter Server v2.5 is listening on port $port..." -ForegroundColor Green
+Write-Host "MediaHunter Server v2.10 is listening on port $port..." -ForegroundColor Green
 
 while ($listener.IsListening) {
     try {
@@ -802,7 +802,14 @@ while ($listener.IsListening) {
                 }
 
                 $targetCacheDir = Join-Path $cacheRootDir $cacheId
+                $taskJsonPath = Join-Path $taskDir "$cacheId.json"
                 if ($action -eq "discard") {
+                    # 已进入合并流程或已合并完成时跳过清理，防止关页误删缓存目录与结果通知
+                    if (Test-Path -LiteralPath $taskJsonPath) {
+                        Send-JsonResponse -Response $response -StatusCode 200 -JsonBody '{"status":"ok","action":"discard","skipped":true}'
+                        $response.Close()
+                        continue
+                    }
                     if (Test-Path -LiteralPath $targetCacheDir) {
                         Remove-Item -LiteralPath $targetCacheDir -Recurse -Force -ErrorAction SilentlyContinue
                     }
@@ -820,7 +827,6 @@ while ($listener.IsListening) {
                 $isFromToast = ([string]::IsNullOrWhiteSpace($videoTrackId) -and [string]::IsNullOrWhiteSpace($audioTrackId))
 
                 # 防重：若已由通知中心或网页提交合并任务；若是前端收到 merge.req 刷完尾块后回调，则写入 merge.ready 放行 Worker
-                $taskJsonPath = Join-Path $taskDir "$cacheId.json"
                 if (Test-Path -LiteralPath $taskJsonPath) {
                     if (-not $isFromToast -and (Test-Path -LiteralPath $targetCacheDir) -and (Test-Path -LiteralPath (Join-Path $targetCacheDir "merge.req"))) {
                         $readyObj = [ordered]@{
