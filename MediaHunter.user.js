@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         MediaHunter 媒体猎手 (V9.5.3 热路径零拷贝与预编译优化)
+// @name         MediaHunter 媒体猎手 (V9.5.6 修复短预览抢占导致列表跳变)
 // @namespace    http://tampermonkey.net/
-// @version      9.5.3
-// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V9.5.3] MSE appendBuffer 先零拷贝查重再深拷贝并移除逐片选轨与弹窗关闭态后台刷新；预编译文本提取与分辨率正则；合并重复辅助函数并清理 9 处零读取死变量/字段。
+// @version      9.5.6
+// @description  Strict rules for ghost resources. Intercept native payload. Extreme performance optimization with chunking and LRU cache. Local API Architecture integration. Auto-close on download success. Bulletproof MPD XML namespace and ISO-8601 duration parser. [V9.5.6] 统一 updateActiveVideoInfo 全来源面积与长短视频防抖保护（阻止短预览覆盖主播放器/直播，放行短贴片切正片或直播），移除 onMediaSwitch 与 scanDOM 中绕过保护的重复调用。
 // @author       yudong2ao & Gemini
 // @match        *://*/*
 // @grant        GM_setClipboard
@@ -33,6 +33,7 @@
     const MAX_CONCURRENT_MANIFESTS = 3;
     const PROBE_TIMEOUT_MS = 8000;
     const MAX_TEXT_INSPECT_BYTES = 2 * 1024 * 1024;
+    const MAX_TEXT_EXTRACT_STREAMS = 12;
     const MAX_BINARY_SNIFF_BYTES = 512 * 1024;
     const SNIFF_TIMEOUT_MS = 3000;
     const MAX_FORCE_URLS = 200;
@@ -1485,7 +1486,8 @@
                 if (item.ext && media.ext && item.ext.toLowerCase() !== media.ext.toLowerCase()) return;
                 const itemRes = (item.resolution && item.resolution !== '--') ? item.resolution : '';
                 const mediaRes = (media.width > 0 && media.height > 0) ? getResolution(media.width, media.height) : (media.resolution || '');
-                if (itemRes && mediaRes && itemRes !== mediaRes) return;
+                // 回填卡已有明确分辨率时，禁止被无分辨率或分辨率不一致的候选（如子清单 index.m3u8）抢先模糊融合
+                if (itemRes && itemRes !== mediaRes) return;
                 if (!media.isLive && item.duration > 0 && media.duration > 0 && Math.abs(item.duration - media.duration) > 3) return;
                 candMatches.push(idx);
             });
@@ -1522,11 +1524,16 @@
             // 若既存卡片是同页面提前回填的占位卡，直接原地融合为本页嗅探到的真实资源（转正，不重复显示）
             if (existing._isRestoredTask && !media._isRestoredTask) {
                 STATE.sniffedUrls.add(media.url);
+                const hasNewRes = Boolean((media.width > 0 && media.height > 0) || (media.resolution && media.resolution !== '--'));
+                const keepRes = Boolean(!hasNewRes && existing.resolution && existing.resolution !== '--');
                 STATE.mediaList[existingIndex] = {
                     ...existing,
                     ...media,
                     id: existing.id,
                     title: (media.title && media.title !== '未知媒体资源') ? media.title : existing.title,
+                    // 融合转正时保护既有非空分辨率，避免被空值覆盖成 '--'
+                    resolution: keepRes ? existing.resolution : media.resolution,
+                    resGuessed: keepRes ? Boolean(existing.resGuessed) : Boolean(media.resGuessed),
                     _dedupKey: media._dedupKey || existing._dedupKey,
                     _isRestoredTask: false,
                     _hasAudioPair: false,
@@ -1699,6 +1706,12 @@
         // 零拷贝快速预检：不含目标媒体后缀直接返回，跳过调度与全文反转义
         if (!REGEX_MEDIA_EXT_FAST.test(text)) return;
 
+        // 跳过清单正文自身的批量防洪判断（如多清晰度绝对路径 Master m3u8 / MPD），仅对非清单文本/JSON 启用熔断
+        const headSample = text.length > 1024 ? text.slice(0, 1024) : text;
+        const headNoBom = headSample.replace(/^\uFEFF/, '').trimStart();
+        const isManifestText = /^#EXTM3U/i.test(headNoBom) ||
+            (!/<(?:!doctype\s+html|html\b)/i.test(headNoBom) && /<MPD[\s>]/i.test(headNoBom));
+
         const schedule = window.requestIdleCallback || window.setTimeout;
         schedule(() => {
             if (sourceSessionId !== PAGE_SESSION_ID) return;
@@ -1712,48 +1725,97 @@
                     .replace(/\\u003f/gi, '?')
                     .replace(/&amp;/gi, '&')
                 : text;
-            const handleMatch = (rawUrl, isProtocolRelative) => {
+            const candidates = [];
+            const seenInBatch = new Set();
+            const streamKeys = new Set();
+
+            // 收集单次响应内去重后的候选链接；命中防洪阀时返回 true 立即中止扫描
+            const collectMatch = (rawUrl, isProtocolRelative) => {
                 let cleanUrl = rawUrl.replace(/&amp;/gi, '&').replace(/\\u0026/gi, '&');
                 if (isProtocolRelative) {
                     try {
                         cleanUrl = new URL(cleanUrl, document.baseURI).href;
                     } catch (e) {
-                        return;
+                        return false;
                     }
                 }
-                if (!GLOBAL_EXTRACTED_TEXT_URLS.has(cleanUrl)) {
-                    GLOBAL_EXTRACTED_TEXT_URLS.add(cleanUrl);
-                    if (!STATE.sniffedUrls.has(cleanUrl) && !INFLIGHT_KEYS.has(getMediaDedupKey(cleanUrl))) {
-                        checkNetworkResource(cleanUrl, null, sourceSessionId);
+                if (seenInBatch.has(cleanUrl)) return false;
+                seenInBatch.add(cleanUrl);
+
+                let parsedUrl = null;
+                try { parsedUrl = new URL(cleanUrl, document.baseURI); } catch (e) { }
+                const dedupKey = getMediaDedupKey(cleanUrl, parsedUrl);
+
+                if (!isManifestText && !REGEX_IGNORE_URLS.test(cleanUrl)) {
+                    const fmt = detectFormat(cleanUrl, null, parsedUrl);
+                    const ext = fmt && fmt.ext ? fmt.ext.toLowerCase() : '';
+                    if (ext === 'm3u8' || ext === 'mpd' || ext === 'flv') {
+                        streamKeys.add(dedupKey);
+                        // 超过阈值判定为推荐列表/直播大厅推广响应，跳过整批自动探测（且不写入 GLOBAL_EXTRACTED_TEXT_URLS）
+                        if (streamKeys.size > MAX_TEXT_EXTRACT_STREAMS) {
+                            return true;
+                        }
                     }
                 }
+
+                candidates.push({ cleanUrl, dedupKey });
+                return false;
             };
 
             REGEX_EXTRACT_ABS_URL.lastIndex = 0;
             let match;
             while ((match = REGEX_EXTRACT_ABS_URL.exec(cleanText)) !== null) {
-                handleMatch(match[0], false);
+                if (collectMatch(match[0], false)) return;
             }
 
             // 兼容协议相对媒体链接（如 //s36.bigcdn.cc/.../720.mp4），排除注释 /// 与已带协议头的 URL
             REGEX_EXTRACT_PROTO_REL_URL.lastIndex = 0;
             while ((match = REGEX_EXTRACT_PROTO_REL_URL.exec(cleanText)) !== null) {
-                handleMatch(match[0], true);
+                if (collectMatch(match[0], true)) return;
+            }
+
+            for (const item of candidates) {
+                if (!GLOBAL_EXTRACTED_TEXT_URLS.has(item.cleanUrl)) {
+                    GLOBAL_EXTRACTED_TEXT_URLS.add(item.cleanUrl);
+                    if (!STATE.sniffedUrls.has(item.cleanUrl) && !INFLIGHT_KEYS.has(item.dedupKey)) {
+                        checkNetworkResource(item.cleanUrl, null, sourceSessionId);
+                    }
+                }
             }
         }, { timeout: 2000 });
     }
 
-    function updateActiveVideoInfo(duration, width, height, fromIframe = false, isLive = false) {
+    function updateActiveVideoInfo(duration, width, height, _fromIframe = false, isLive = false) {
         const liveFlag = Boolean(isLive || duration === Infinity);
         if (!liveFlag && (!duration || !isFinite(duration) || duration <= 0)) return;
-        const area = (width || 0) * (height || 0);
-        const prevArea = (ACTIVE_VIDEO_INFO.width || 0) * (ACTIVE_VIDEO_INFO.height || 0);
-        const isStale = Date.now() - ACTIVE_VIDEO_INFO.updatedAt > 5000;
-        if (fromIframe && !isStale && area < prevArea) return;
 
         const nextDuration = liveFlag ? Infinity : duration;
-        const durChanged = liveFlag !== Boolean(ACTIVE_VIDEO_INFO.isLive) ||
-            (!liveFlag && Math.abs((ACTIVE_VIDEO_INFO.duration || 0) - nextDuration) > 1);
+        const area = (width || 0) * (height || 0);
+        const prevArea = (ACTIVE_VIDEO_INFO.width || 0) * (ACTIVE_VIDEO_INFO.height || 0);
+        const prevLive = Boolean(ACTIVE_VIDEO_INFO.isLive);
+        const prevDuration = prevLive ? Infinity : (ACTIVE_VIDEO_INFO.duration || 0);
+        const isStale = Date.now() - ACTIVE_VIDEO_INFO.updatedAt > 5000;
+
+        if (prevArea > 0 || prevLive) {
+            const prevIsLongMain = prevLive || (prevDuration >= 30 && prevArea >= 640 * 360);
+            const nextIsShortPreview = !liveFlag && nextDuration <= 10;
+
+            // 长视频或直播主播放器一旦锁定，严禁被超短预览覆盖（即便超过 5s 未刷新；SPA 切页会主动清零）
+            if (prevIsLongMain && nextIsShortPreview) return;
+
+            // 统一全来源面积保护：面积更小原则上不得覆写主播放器；仅放行短贴片切正片/直播或过期非短预览更新
+            if (area < prevArea) {
+                const isMainAfterShortAd = !prevLive && prevDuration > 0 && prevDuration <= 60 && (
+                    liveFlag ||
+                    (nextDuration >= 120 && nextDuration > prevDuration * 3 && area >= prevArea * 0.35)
+                );
+                const allowStaleReplace = isStale && (liveFlag || nextDuration >= 30) && area >= prevArea * 0.35;
+                if (!isMainAfterShortAd && !allowStaleReplace) return;
+            }
+        }
+
+        const durChanged = liveFlag !== prevLive ||
+            (!liveFlag && Math.abs(prevDuration - nextDuration) > 1);
         ACTIVE_VIDEO_INFO = {
             duration: nextDuration,
             width: width || 0,
@@ -1904,7 +1966,7 @@
                             const liveRes = getResolution(el.videoWidth, el.videoHeight);
                             const liveIsLive = el.duration === Infinity;
                             if (IS_TOP) {
-                                updateActiveVideoInfo(liveIsLive ? Infinity : el.duration, el.videoWidth, el.videoHeight, false, liveIsLive);
+                                // 统一经由 syncDomRes 内部受保护的 updateActiveVideoInfo 更新，避免先以 fromIframe=false 污染 prevArea
                                 syncDomRes(liveRes, el.videoWidth, el.videoHeight, liveIsLive ? Infinity : el.duration, liveIsLive);
                             } else {
                                 window.top.postMessage({ type: 'MH_SYNC_DOM_RES', resolution: liveRes, width: el.videoWidth, height: el.videoHeight, duration: liveIsLive ? 0 : el.duration, isLive: liveIsLive }, '*');
@@ -2024,7 +2086,6 @@
             let activeDuration = (!activeIsLive && isFinite(activeVideoEl.duration) && activeVideoEl.duration > 0) ? activeVideoEl.duration : 0;
 
             if (IS_TOP) {
-                if (activeIsLive || activeDuration > 0) updateActiveVideoInfo(activeIsLive ? Infinity : activeDuration, activeWidth, activeHeight, false, activeIsLive);
                 syncDomRes(activeRes, activeWidth, activeHeight, activeIsLive ? Infinity : activeDuration, activeIsLive);
             } else {
                 window.top.postMessage({ type: 'MH_SYNC_DOM_RES', resolution: activeRes, width: activeWidth, height: activeHeight, duration: activeDuration, isLive: activeIsLive }, '*');
@@ -4891,8 +4952,9 @@
         const primaryList = [];
         const otherList = [];
         displayList.forEach(m => {
-            const isUnparsedMainStream = (m.ext === 'm3u8' || m.ext === 'mpd') && (!m.duration || m.duration <= 0);
-            if (m.isPageUrl || m.isLive || isMatched(m) || isUnparsedMainStream) {
+            // 直播流时长恒为 0，必须排除 isLive 避免误判为未解析主清单；同时保留活跃/回填任务以免隐藏置顶区卡片
+            const isUnparsedMainStream = !m.isLive && (m.ext === 'm3u8' || m.ext === 'mpd') && (!m.duration || m.duration <= 0);
+            if (m.isPageUrl || m._activeTaskId || m._isRestoredTask || isMatched(m) || isUnparsedMainStream) {
                 primaryList.push(m);
             } else {
                 otherList.push(m);
@@ -4916,9 +4978,14 @@
             }
         });
 
-        // 组内按「直播优先 → 视频优先 → 真实分辨率优先 → 像素面积降序 → 码率/档位降序」稳定排序
+        // 仅在直播上下文（主播放器 duration=Infinity 或原生直播间路径）置顶 LIVE，避免点播页少量推荐直播压底主视频
+        const preferLive = Boolean(ACTIVE_VIDEO_INFO.isLive || isLikelyLivePage(window.location.href));
+
+        // 组内按「上下文直播/点播优先 → 视频优先 → 真实分辨率优先 → 像素面积降序 → 码率/档位降序」稳定排序
         const compareQuality = (a, b) => {
-            const liveDiff = (b.isLive ? 1 : 0) - (a.isLive ? 1 : 0);
+            const liveDiff = preferLive
+                ? ((b.isLive ? 1 : 0) - (a.isLive ? 1 : 0))
+                : ((a.isLive ? 1 : 0) - (b.isLive ? 1 : 0));
             if (liveDiff !== 0) return liveDiff;
             const typeRank = (m) => (m.type === 'audio' ? 1 : 0);
             const tDiff = typeRank(a) - typeRank(b);
@@ -5160,13 +5227,46 @@
             activeTaskPollTimer = null;
         }
     }
-    // 尝试用已缓存的后端活跃任务快照立即认领单条媒体（零额外网络请求）
+    // 尝试用已缓存的后端活跃任务快照立即认领单条媒体（保证同一 taskId 全局唯一归属）
     function claimActiveTaskForMedia(media) {
         if (!media || media._activeTaskId || ACTIVE_TASKS_CACHE.size === 0) return false;
         const dk = media._dedupKey || getMediaDedupKey(media.url);
         const snap = ACTIVE_TASKS_CACHE.get(dk);
         if (!snap || !ACTIVE_TASK_STATES.has(snap.status)) return false;
-        media._activeTaskId = String(snap.taskId);
+        const tid = String(snap.taskId);
+        const snapDk = String(snap.dedupKey || '');
+
+        // 若同一 taskId 已被其他卡片占用，仅在旧持有者并非 dedupKey 精确匹配时迁移回当前精确卡片
+        const holder = STATE.mediaList.find(m => m && m !== media && m._activeTaskId === tid);
+        if (holder) {
+            const holderDk = holder._dedupKey || getMediaDedupKey(holder.url);
+            const holderExact = Boolean(snapDk && holderDk === snapDk);
+            if (holderExact) return false;
+
+            media._activeTaskId = tid;
+            media._taskStatus = holder._taskStatus || String(snap.status);
+            media._taskProgress = (typeof holder._taskProgress === 'number' && holder._taskProgress >= 0)
+                ? holder._taskProgress
+                : ((typeof snap.progressPercent === 'number' && snap.progressPercent >= 0) ? snap.progressPercent : 0);
+            media._taskElapsedSec = (typeof holder._taskElapsedSec === 'number' && holder._taskElapsedSec >= 0)
+                ? holder._taskElapsedSec
+                : ((typeof snap.elapsedSec === 'number' && snap.elapsedSec >= 0) ? Math.floor(snap.elapsedSec) : 0);
+            media._taskStartAt = holder._taskStartAt || 0;
+
+            if (holder._isRestoredTask) {
+                const holderIdx = STATE.mediaList.indexOf(holder);
+                if (holderIdx !== -1) STATE.mediaList.splice(holderIdx, 1);
+            } else {
+                holder._activeTaskId = '';
+                holder._taskStatus = '';
+                holder._taskProgress = 0;
+                holder._taskElapsedSec = 0;
+                holder._taskStartAt = 0;
+            }
+            return true;
+        }
+
+        media._activeTaskId = tid;
         media._taskStatus = String(snap.status);
         media._taskProgress = (typeof snap.progressPercent === 'number' && snap.progressPercent >= 0) ? snap.progressPercent : 0;
         media._taskElapsedSec = (typeof snap.elapsedSec === 'number' && snap.elapsedSec >= 0) ? Math.floor(snap.elapsedSec) : 0;
@@ -5252,8 +5352,9 @@
             }
 
             if (activeSnaps.length > 0) {
-                STATE.mediaList.forEach(m => {
-                    if (claimActiveTaskForMedia(m)) changed = true;
+                // 使用快照副本遍历，防止迁移占位卡时 splice 跳过后续元素
+                [...STATE.mediaList].forEach(m => {
+                    if (STATE.mediaList.includes(m) && claimActiveTaskForMedia(m)) changed = true;
                 });
                 // 同一播放页尚未认领的活跃下载/录制任务，立即重建置顶卡片（无需等待本页嗅探完成）
                 activeSnaps.forEach(snap => {
